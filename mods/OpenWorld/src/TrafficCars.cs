@@ -1,30 +1,38 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.Rendering;
 
 namespace HalfGripOpenWorld
 {
 	/// <summary>
-	/// The traffic in the game (stage 2 of the plan): every car of the race's day of traffic (<see cref="TrafficDay"/>) that is near the
-	/// player drawn where its timetable puts it, driving, pulling out of and into its space, or parked (<see cref="TrafficParking"/>).
-	/// The day is built on a worker from the race's seed at the start, so every machine in a room has the same cars in the same places
-	/// with no messages. The cars are the game's own enemy car's bodies (its models, painted from a palette of everyday colours, the same
-	/// colour for the same car every race), copied as meshes only: no physics, no AI, no guns. Each has a box on the game's Enemy layer
-	/// moved with it, so hitting one is hitting a wall (the respawn already keeps clear of that layer). At night the nearest few
-	/// moving cars light the road with the enemy car's own headlight.
+	/// The traffic in the game (the rework's phase 5): every car of the race's live traffic (<see cref="TrafficLive"/>) near the player drawn
+	/// where the simulation has it, driving (micro near the player, meso further off) or parked in its spot. The traffic is built on a
+	/// worker from the race's seed at the start, then run on the race clock here every frame.
 	///
-	/// Drawn from a pool, the nearest cars only (moving ones count as nearer). World positions are kept as doubles and turned into the
-	/// scene's on every frame, so an origin shift needs nothing here.
+	/// <para>The cars are the game's own enemy car's bodies (its models, painted from a palette of everyday colours, the same colour for the
+	/// same car every race), copied as meshes only: no physics, no AI, no guns (carried over from the old traffic's drawing on
+	/// <c>traffic-test-branch</c>). Each has a box on the game's Enemy layer moved with it, so hitting one is hitting a wall, for now: the
+	/// nearest moving cars become physics cars in a later step. At night the nearest few moving cars light the road with the enemy car's own
+	/// headlight.</para>
+	///
+	/// <para>Drawn from a pool, the nearest cars only (moving ones count as nearer). World positions are kept as doubles and turned into the
+	/// scene's on every frame, so an origin shift needs nothing here. A car pulling out of its spot or into one drives its way between the two
+	/// (<see cref="Manoeuvre"/>: <see cref="TrafficLive"/> gives its pose along it as a driving one).</para>
 	/// </summary>
 	internal sealed partial class TrafficCars : MonoBehaviour
 	{
-		/// <summary>One line for the debug overlay (ShowCoords).</summary>
+		/// <summary>One line (or a few) for the debug overlay (ShowCoords).</summary>
 		internal static string Status;
 
-		/// <summary>How far moving and parked cars are drawn (units: about 270 m and 140 m), and at most how many.</summary>
-		private const float MovingReach = 900f, ParkedReach = 450f;
-		private const int MostDrawn = 72;
+		/// <summary>The race's traffic once built (null before, or if it failed): the map overlay and other debug views read it.</summary>
+		internal static TrafficLive Live;
+
+		/// <summary>How far moving and parked cars are drawn (units: about 450 m and 230 m), and at most how many.</summary>
+		private const float MovingReach = 1500f, ParkedReach = 750f;
+		private const int MostDrawn = 240;
+
+		/// <summary>Past this a car is drawn without shadows (about 75 m).</summary>
+		private const float ShadowAt = 250f;
 
 		/// <summary>Moving cars are chosen as if this much nearer than they are, so a town's parked cars never crowd out the road's.</summary>
 		private const float MovingWeight = 0.4f;
@@ -54,27 +62,28 @@ namespace HalfGripOpenWorld
 		private sealed class Look
 		{
 			public GameObject Template;
-			/// <summary>Its renderers that take the paint (indices in the template's renderers), and its wheels (indices in its transforms).</summary>
+			/// <summary>Its renderers that take the paint (indices in the template's renderers), and the painted renderers' own materials.</summary>
 			public int[] Paint;
-			/// <summary>The painted renderers' own materials, which each paint's copies are made from.</summary>
 			public Material[][] PaintMaterials;
 			/// <summary>The lamps (renderers with a glowing material, not painted): their lit materials and dark copies, put on when parked.</summary>
 			public int[] Lamps;
 			public Material[][] LampsLit, LampsDark;
+			/// <summary>Its wheels (indices in its transforms) and each one's axle in its parent's frame.</summary>
 			public int[] Wheels;
-			/// <summary>Each wheel's axle in its parent's frame.</summary>
 			public Vector3[] Axles;
-			/// <summary>The body's box in the car's frame (units), the wheels' lowest point and radius.</summary>
+			/// <summary>The body's box in the car's frame (units), the wheels' lowest point and radius, and half the wheelbase.</summary>
 			public Bounds Box;
 			public float Bottom, WheelRadius, Axle;
 			/// <summary>Where the car stands at rest on its springs as the game's suspension has it (<see cref="TrafficRest"/>), shared by every look.</summary>
 			public Rest Rest;
-			/// <summary>For each of <see cref="Wheels"/>, the game's wheel it copies (its index in the controller's order, front then back).</summary>
+			/// <summary>For each of <see cref="Wheels"/>, the game's wheel it copies (its index in the controller's order, front then back; -1 none).</summary>
 			public int[] WheelCtl;
-			/// <summary>The enemy car's headlight, in the car's frame (none: no light).</summary>
+			/// <summary>The enemy car's headlight, in the car's frame.</summary>
 			public bool HasLight;
 			public Vector3 LightAt;
 			public Quaternion LightTurn;
+			/// <summary>Its renderers' own shadows (as the enemy car's), for a near car's.</summary>
+			public UnityEngine.Rendering.ShadowCastingMode[] ShadowModes;
 		}
 
 		/// <summary>A car being drawn.</summary>
@@ -88,38 +97,38 @@ namespace HalfGripOpenWorld
 			public Transform[] Wheels;
 			public Quaternion[] WheelRest;
 			public float Spin;
-			/// <summary>Where it was drawn last frame while driving (world x, z), for turning the wheels by what it moved; NaN: not driving.</summary>
-			public double LastX = double.NaN, LastZ;
 			public Light Light;
 			public int Car = -1;
 			public bool Seen;
 			public int Paint = -1;
-			/// <summary>Parked: the spot it was placed at (its leg), so a parked car is placed once.</summary>
-			public int ParkedLeg = int.MinValue;
-			public bool Placed;
-			/// <summary>Whether its lamps are lit (driving) or dark (parked); -1 not set yet.</summary>
+			/// <summary>Whether its lamps are lit (driving) or dark (parked); -1 not set yet. Whether its shadows are on.</summary>
 			public int LampsOn = -1;
+			public bool Shadows = true;
+			/// <summary>Where it was last drawn (world x, z, the way it faced) and what it was doing; NaN: not drawn yet.</summary>
+			public double LastX = double.NaN, LastZ, LastHx, LastHz;
+			public byte LastKind;
+			/// <summary>Parked: where it was stood (world x, z), so a parked car is placed once.</summary>
+			public double PlacedX = double.NaN, PlacedZ;
 		}
 
 		private TrackManager tm;
-		private System.Threading.Tasks.Task<(TrafficDay day, TrafficParking parking)> building;
-		private TrafficDay day;
-		private TrafficParking parking;
-		/// <summary>Which cars are behind their timetable or gone (stage 3 writes it; empty until then), and the drawn cars it guards.</summary>
-		private TrafficLate late;
-		private readonly List<TrafficLate.Near> nearCars = new List<TrafficLate.Near>();
-		private double playerX, playerZ;
-
-		/// <summary>The race's lateness ledger (null until the day is built): stage 3's physics cars put a car back on its timetable through it.</summary>
-		internal TrafficLate Late => late;
-		private double startHour;
-		private int raceSeed;
+		private System.Threading.Tasks.Task<TrafficLive> building;
+		private TrafficLive live;
+		/// <summary>
+		/// In a room, the traffic's lockstep (<see cref="TrafficRoom"/>), a state from the host being loaded on a worker, and (another machine)
+		/// how far its drawing runs behind its clock: never past the last step the host's bundles have run, eased back towards the clock.
+		/// </summary>
+		private TrafficRoom room;
+		private System.Threading.Tasks.Task<TrafficLive> loading;
+		private double drawBehind;
 		private bool failed;
+		private int raceSeed;
+		private double startSecond;
 		private Look[] looks;
 		private Light lightTemplate;
 		private int layer, groundMask;
 		private readonly Dictionary<(Material, int), Material> painted = new Dictionary<(Material, int), Material>();
-		private readonly Dictionary<int, View> live = new Dictionary<int, View>();
+		private readonly Dictionary<int, View> drawn = new Dictionary<int, View>();
 		private readonly List<Stack<View>> spare = new List<Stack<View>>();
 		private readonly List<(float d, int car, bool moving)> near = new List<(float, int, bool)>();
 		private readonly List<int> chosen = new List<int>();
@@ -128,7 +137,8 @@ namespace HalfGripOpenWorld
 		private float nextChoose;
 		private double chosenX, chosenZ;
 		private int drawnMoving, drawnParked, lit;
-		private float chooseMs;
+		private float chooseMs, drawMs;
+		private int following = -1;
 
 		internal void Setup(TrackManager track)
 		{
@@ -141,9 +151,9 @@ namespace HalfGripOpenWorld
 			// The ground and the roads, the lots and the drives: what a car stands on.
 			int floor = LayerMask.NameToLayer("Floor");
 			groundMask = (1 << 0) | (floor >= 0 ? 1 << floor : 0);
-			int seed = Weather.Seed;
-			raceSeed = seed;
-			startHour = Sky.StartHourOf(seed);
+			raceSeed = Weather.Seed;
+			startSecond = Schedules.StartOf(Sky.StartHourOf(raceSeed));
+			Live = null;
 			try
 			{
 				GameObject prefab = tm.enemyCarPrefab;
@@ -163,11 +173,94 @@ namespace HalfGripOpenWorld
 				failed = true;
 				return;
 			}
-			building = System.Threading.Tasks.Task.Run(() =>
+			int seed = raceSeed;
+			double start = startSecond;
+			TrafficRoom.DropAll();
+			building = System.Threading.Tasks.Task.Run(() => TrafficLive.Build(seed, start, Network.SpawnX, Network.SpawnZ));
+		}
+
+		/// <summary>The traffic's messages go through the game's network (the room's host settling each step's inputs).</summary>
+		private sealed class RoomLink : TrafficRoom.ILink
+		{
+			public bool IsHost => !EventLink.InRoom || HalfGripTools.Net.IsHost;
+
+			public ulong Local => EventLink.InRoom ? HalfGripTools.Net.LocalId : TrafficLive.Alone;
+
+			public void ToHost(byte[] data)
 			{
-				TrafficDay d = new TrafficDay(seed);
-				return (d, d.Parking);
-			});
+				EventLink.TrafficToHost(data);
+			}
+
+			public void ToAll(byte[] data)
+			{
+				EventLink.TrafficToAll(data);
+			}
+
+			public void ToOne(ulong to, byte[] data)
+			{
+				EventLink.TrafficToOne(to, data);
+			}
+
+			public void ToAllFast(byte[] data)
+			{
+				EventLink.TrafficToAllFast(data);
+			}
+		}
+
+		/// <summary>
+		/// In a room, each frame before the traffic steps: the messages come read, players joined and left told to the room, a state from the
+		/// host loaded put in place. False while this machine waits for the host's state (its traffic stands still). Its inputs go to the
+		/// host after its physics cars are read (<see cref="TrafficRoom.Tick"/>).
+		/// </summary>
+		private bool RoomFrame()
+		{
+			if (room == null)
+			{
+				return true;
+			}
+			List<(ulong id, bool joined)> events = TrafficRoom.TakePlayerEvents();
+			if (events != null)
+			{
+				foreach ((ulong id, bool joined) in events)
+				{
+					if (joined)
+					{
+						room.PlayerJoined(id);
+					}
+					else
+					{
+						room.PlayerLeft(id);
+					}
+				}
+			}
+			List<(ulong from, byte[] data)> list = TrafficRoom.Take();
+			if (list != null)
+			{
+				foreach ((ulong from, byte[] data) in list)
+				{
+					room.Receive(from, data);
+				}
+			}
+			if (loading != null && loading.IsCompleted)
+			{
+				if (loading.IsFaulted || loading.Result == null)
+				{
+					Mod.Log.LogWarning("Traffic: the room's host's traffic could not be loaded: " + loading.Exception);
+					loading = null;
+					return false;
+				}
+				ClearPhysics();
+				live = loading.Result;
+				loading = null;
+				Live = live;
+				room.Attach(live);
+				Mod.Log.LogInfo("Traffic: the room's host's traffic loaded at step " + live.Steps + " (" + TrafficLive.Clock(live.M.Now) + ")");
+			}
+			if (room.AwaitingState || room.Live == null)
+			{
+				return false;
+			}
+			return true;
 		}
 
 		// ---- the bodies -------------------------------------------------------------------------------------------------------
@@ -178,7 +271,9 @@ namespace HalfGripOpenWorld
 		/// length and where it is drawn in its parent's frame. Worked out from the first physics body woken at the race's start
 		/// (<see cref="LearnRestFrom"/>), as the game's own <c>Start</c> leaves it: the prefab can't give it (its rigidbody reports no centre
 		/// of mass, and the wheels' places the suspension uses are only taken in <c>Start</c>). Until then not <see cref="Ok"/>: the wheels
-		/// are drawn at the springs' full length and a physics car is put down where the drawn one is, as before.
+		/// are drawn at the springs' full length and a physics car is put down where the drawn one is, as before. Without it a parked car
+		/// stood on its springs at full length and the physics car that took its place sank onto them and bounced (the owner, on the old
+		/// traffic and again on the rework).
 		/// </summary>
 		internal sealed class Rest
 		{
@@ -220,8 +315,10 @@ namespace HalfGripOpenWorld
 
 		/// <summary>
 		/// A copy of model <paramref name="index"/>'s meshes (and the wheels, which every model shares) as plain renderers under an inactive
-		/// root, laid out as in the car with the car's own scale: everything a model shows when the game puts it on, nothing that is
-		/// switched off (the guns, the nitro flames) and no effects, sounds or scripts.
+		/// root, laid out as in the car with the car's own scale: everything a model shows when the game puts it on, nothing that is switched
+		/// off (the guns, the nitro flames) and no effects, sounds or scripts. The wheels are let down to where the game draws them with the
+		/// springs at full length (the prefab has them where a loaded spring would put them, so a parked copy squatted) until the rest is
+		/// known (<see cref="LearnRestFrom"/> moves them there).
 		/// </summary>
 		private Look MakeLook(GameObject prefab, CarSkinController skin, GameObject[] models, int index, List<Transform> ctl)
 		{
@@ -234,14 +331,10 @@ namespace HalfGripOpenWorld
 			HashSet<Transform> lowered = new HashSet<Transform>();
 			HashSet<MeshRenderer> paint = new HashSet<MeshRenderer>();
 			HashSet<Transform> wheels = new HashSet<Transform>();
-			// From the car's frame (scaled as the car is) to its parts'.
 			Matrix4x4 toCar = Matrix4x4.Scale(root.localScale) * root.worldToLocalMatrix;
-			bool any = false;
+			bool any = false, anyWheel = false;
 			Bounds box = default, wheelBox = default;
-			bool anyWheel = false;
 			float wheelRadius = 0f;
-			// The wheels, until the rest is known (LearnRestFrom moves them there), where the game draws them at the springs' full length:
-			// widened as it widens them, let down. The prefab has them where a loaded spring would put them, so a parked copy squatted.
 			Dictionary<Transform, Vector3> wheelPlace = WheelPlaces(prefab);
 			Dictionary<Transform, Transform> wheelOf = new Dictionary<Transform, Transform>();
 			foreach (MeshRenderer r in root.GetComponentsInChildren<MeshRenderer>(true))
@@ -266,13 +359,11 @@ namespace HalfGripOpenWorld
 				if (wheel != null && wheelPlace.TryGetValue(wheel, out Vector3 local))
 				{
 					Transform wc = copies[wheel];
-					if (!lowered.Contains(wc))
+					if (lowered.Add(wc))
 					{
-						lowered.Add(wc);
 						wc.localPosition = local;
 						wheelOf[wc] = wheel;
 					}
-					// The same move in the car's frame, for the box and the wheels' bottom.
 					b.center += (toCar * wheel.parent.localToWorldMatrix).MultiplyVector(local - wheel.localPosition);
 				}
 				if (wheel != null)
@@ -305,6 +396,11 @@ namespace HalfGripOpenWorld
 				return null;
 			}
 			MeshRenderer[] renderers = template.GetComponentsInChildren<MeshRenderer>(true);
+			UnityEngine.Rendering.ShadowCastingMode[] shadowModes = new UnityEngine.Rendering.ShadowCastingMode[renderers.Length];
+			for (int k = 0; k < renderers.Length; k++)
+			{
+				shadowModes[k] = renderers[k].shadowCastingMode;
+			}
 			Transform[] all = template.GetComponentsInChildren<Transform>(true);
 			List<int> paintAt = new List<int>(), wheelAt = new List<int>(), wheelCtl = new List<int>();
 			List<Vector3> axles = new List<Vector3>();
@@ -376,6 +472,7 @@ namespace HalfGripOpenWorld
 				Bottom = anyWheel ? wheelBox.min.y : box.min.y,
 				WheelRadius = Mathf.Max(0.5f, wheelRadius),
 				Axle = anyWheel ? Mathf.Max(2f, wheelBox.extents.z * 0.85f) : Mathf.Max(2f, box.extents.z * 0.6f),
+				ShadowModes = shadowModes,
 				Rest = rest,
 				WheelCtl = wheelCtl.ToArray(),
 			};
@@ -413,8 +510,8 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
-		/// Where each of the enemy car's wheels is drawn on a parked copy (in its parent's frame) until the rest is known: as the game draws
-		/// it with the spring at full length, its place widened by 1.1 as <c>InitializeWheels</c> widens it and let down by (length - 0.3).
+		/// Where each of the enemy car's wheels is drawn on a copy (in its parent's frame) until the rest is known: as the game draws it with
+		/// the spring at full length, its place widened by 1.1 as <c>InitializeWheels</c> widens it and let down by (length - 0.3).
 		/// </summary>
 		private static Dictionary<Transform, Vector3> WheelPlaces(GameObject prefab)
 		{
@@ -428,8 +525,8 @@ namespace HalfGripOpenWorld
 			foreach (Transform w in ControllerWheels(prefab))
 			{
 				Vector3 place = root.InverseTransformPoint(w.position);
-				Vector3 drawn = new Vector3(place.x * 1.1f, place.y - (cc.suspensionRestLength - 0.3f), place.z);
-				at[w] = w.parent.InverseTransformPoint(root.TransformPoint(drawn));
+				Vector3 shown = new Vector3(place.x * 1.1f, place.y - (cc.suspensionRestLength - 0.3f), place.z);
+				at[w] = w.parent.InverseTransformPoint(root.TransformPoint(shown));
 			}
 			return at;
 		}
@@ -442,7 +539,7 @@ namespace HalfGripOpenWorld
 		/// </summary>
 		internal void LearnRestFrom(TrafficBody b)
 		{
-			if (rest.Ok || b == null || b.Cc == null || b.Rb == null)
+			if (rest.Ok || b == null || b.Cc == null || b.Rb == null || looks == null)
 			{
 				return;
 			}
@@ -509,10 +606,9 @@ namespace HalfGripOpenWorld
 				+ ", root " + rest.Height.ToString("0.000") + " over the ground, pitched " + rest.PitchDeg.ToString("0.00") + " deg; " + moved + " drawn cars' wheels moved there");
 		}
 
-		/// <summary>Every drawn car's wheels (live and spare, and the looks' templates) put where the game draws them at rest. Returns how many cars.</summary>
+		/// <summary>Every drawn car's wheels (drawn and spare, and the looks' templates) put where the game draws them at rest. Returns how many drawn cars.</summary>
 		private int ApplyRest()
 		{
-			int moved = 0;
 			foreach (Look look in looks)
 			{
 				Transform[] all = look.Template.GetComponentsInChildren<Transform>(true);
@@ -525,9 +621,9 @@ namespace HalfGripOpenWorld
 					}
 				}
 			}
-			foreach (View v in live.Values)
+			foreach (View v in drawn.Values)
 			{
-				moved += RestWheels(v) ? 1 : 0;
+				RestWheels(v);
 			}
 			foreach (Stack<View> s in spare)
 			{
@@ -536,10 +632,11 @@ namespace HalfGripOpenWorld
 					RestWheels(v);
 				}
 			}
-			return moved;
+			return drawn.Count;
 		}
 
-		private bool RestWheels(View v)
+		/// <summary>A drawn car's wheels put at rest, and the car stood again at the rest height where it is next drawn.</summary>
+		private void RestWheels(View v)
 		{
 			for (int i = 0; i < v.Wheels.Length; i++)
 			{
@@ -549,10 +646,7 @@ namespace HalfGripOpenWorld
 					v.Wheels[i].localPosition = rest.Local[c];
 				}
 			}
-			// Stood again at the rest height where it is next drawn.
-			v.Placed = false;
-			v.ParkedLeg = int.MinValue;
-			return true;
+			v.PlacedX = double.NaN;
 		}
 
 		/// <summary>Whether a material glows (a lamp): emission on and brighter than a trace.</summary>
@@ -569,9 +663,8 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
-		/// Whether part <paramref name="t"/> shows on model <paramref name="index"/>: every object from it up to the car switched on, the
-		/// models counted as the skin switches them (only the one worn), nothing under the guns or the effects. The wheel it belongs to,
-		/// if it is under one.
+		/// Whether part <paramref name="t"/> shows on model <paramref name="index"/>: every object from it up to the car switched on, the models
+		/// counted as the skin switches them (only the one worn), nothing under the guns or the effects. The wheel it belongs to, if any.
 		/// </summary>
 		private static bool Shown(Transform t, Transform root, GameObject[] models, int index, out Transform wheel)
 		{
@@ -687,105 +780,195 @@ namespace HalfGripOpenWorld
 			{
 				return;
 			}
-			if (day == null)
+			if (live == null)
 			{
 				if (building == null || !building.IsCompleted)
 				{
 					return;
 				}
-				if (building.IsFaulted || building.Result.day == null)
+				if (building.IsFaulted || building.Result == null)
 				{
-					Mod.Log.LogWarning("The traffic's day could not be made (no traffic this race): " + building.Exception);
+					Mod.Log.LogWarning("The traffic could not be made (no traffic this race): " + building.Exception);
 					failed = true;
 					return;
 				}
-				day = building.Result.day;
-				parking = building.Result.parking;
-				late = new TrafficLate(day);
-				MakeRoom(raceSeed);
+				live = building.Result;
 				building = null;
-				int legs = 0;
-				foreach (TrafficDay.Leg leg in day.Legs)
+				Live = live;
+				if (EventLink.InRoom)
 				{
-					legs += leg.Start >= 0.0 ? 1 : 0;
+					// Lockstep: every machine runs this traffic from the host's bundles of each step's inputs (TrafficRoom).
+					room = new TrafficRoom(new RoomLink());
+					room.StateCame = (at, state) =>
+					{
+						Mod.Log.LogInfo("Traffic: the room's host's traffic came (" + (state.Length / 1024) + " KB, step " + at + "): loading it");
+						loading = System.Threading.Tasks.Task.Run(() => TrafficState.Load(state));
+					};
+					WireBodies(room);
+					room.Attach(live);
+					Mod.Log.LogInfo("Traffic: in a room, " + (room.IsHost ? "the host: settling each step's inputs" : "run from the host's bundles"));
 				}
-				Mod.Log.LogInfo("Traffic: " + day.Cars.Count + " cars, " + legs + " trips on a " + (day.Weekend ? "weekend day" : "weekday") + " from the race's seed, built in " + day.BuildMs.ToString("0") + " ms (the map "
-					+ Traffic.BuildMs.ToString("0") + " ms: " + Traffic.Report + "); parking: at most " + parking.Busiest + " cars at one place, " + parking.Overflow + " stays at the kerb past a place's spaces; up to " + MostPhysics + " physics cars within " + (PhysicsReach / 3.3f).ToString("0") + " m");
+				Schedules p = live.Plans;
+				Mod.Log.LogInfo("Traffic: " + p.Cars.Count + " cars on a " + (p.Weekend ? "weekend day" : "weekday") + " from the race's seed (" + raceSeed + "), from "
+					+ TrafficLive.Clock(live.Start) + "; plans " + p.Report() + "; built in " + live.BuildMs.ToString("0") + " ms (the map: " + Traffic.Report + "); parking: "
+					+ live.Parking.OwnSpaces + " cars with their own space at home, " + live.Parking.KerbHomes + " at the kerb, " + live.Parking.RoundTheBack + " round the back");
 			}
-			if (!Mod.ShowTraffic.Value)
-			{
-				Clear();
-				Status = null;
-				return;
-			}
+			CarControllerNew car = tm.playerCarController;
+			long started = System.Diagnostics.Stopwatch.GetTimestamp();
 			try
 			{
-				Pump();
-				Step();
+				if (car != null)
+				{
+					Origin.World(car.transform.position, out double cx, out double cz);
+					live.PlayerX = cx;
+					live.PlayerZ = cz;
+					live.HasPlayer = true;
+					// Its body for the micro's drivers: where it is, the way it faces and moves (its box as an everyday car's).
+					Vector3 f = car.transform.forward;
+					Vector3 vel = car.rb != null ? car.rb.linearVelocity : Vector3.zero;
+					float fl = Mathf.Sqrt(f.x * f.x + f.z * f.z);
+					live.PlayerBody = new Micro.Body
+					{
+						X = cx,
+						Z = cz,
+						Hx = fl > 1e-4f ? f.x / fl : 0.0,
+						Hz = fl > 1e-4f ? f.z / fl : 1.0,
+						Vx = vel.x,
+						Vz = vel.z,
+						HalfLong = Traffic.CarLength * 0.5,
+						HalfWide = TrafficParking.CarWide * 0.5,
+					};
+					live.HasBody = true;
+				}
+				if (Sky.Skipped > live.SkipAsked + 1e-3)
+				{
+					// The weather's debug skip forward: the traffic follows it (not back: shifted back, the sky is behind the traffic until it catches up).
+					live.SkipAhead(Sky.Skipped - live.SkipAsked);
+				}
+				double now = live.DayAt(tm.TimeSinceRaceStart);
+				bool stepping = RoomFrame();
+				if (room != null && !room.IsHost)
+				{
+					// Drawn behind the clock as far as the host's bundles are (a step's pose is drawn a step behind it): never past the last
+					// step run, so the cars don't stand waiting for the next bundle, eased back as the bundles catch up.
+					double behind = now - live.M.Now;
+					drawBehind = behind > drawBehind ? behind : drawBehind + (behind - drawBehind) * Math.Min(1.0, Time.unscaledDeltaTime * 0.5);
+					now -= drawBehind;
+				}
+				bool show = Mod.ShowTraffic.Value && car != null;
+				// The physics cars' bodies read into their agents first: the step places them where their bodies are.
+				ReadBodies(now);
+				int day = live.DayIndex;
+				if (stepping)
+				{
+					// This machine's inputs to the host (in a room) once its physics cars are read.
+					room?.Tick(Time.realtimeSinceStartupAsDouble);
+					live.Advance(now);
+				}
+				if (live.DayIndex != day)
+				{
+					Mod.Info("Traffic: the day's end; day " + (live.DayIndex + 1) + " begins, a " + (live.Today.Weekend ? "weekend day" : "weekday") + ": " + live.M.Begun
+						+ " cars home began it at once, the rest as they get home; plans " + live.Today.Report());
+				}
+				Bodies(now, live.PlayerX, live.PlayerZ, show);
+				StandIns(now, live.PlayerX, live.PlayerZ, show);
+				SendBodies();
+				if (!show)
+				{
+					Clear();
+					Status = null;
+				}
+				else
+				{
+					Draw(now, live.PlayerX, live.PlayerZ);
+					// The contact physics: a drawn car the player is about to touch becomes a real car (after the drawing: it has the drawn poses).
+					Contact(now);
+					Follow(now);
+				}
 			}
 			catch (Exception e)
 			{
 				Mod.Log.LogWarning("The traffic stopped: " + e);
+				try
+				{
+					ClearPhysics();
+				}
+				catch (Exception e2)
+				{
+					Mod.Log.LogWarning("The traffic's physics cars could not be let go: " + e2.Message);
+				}
 				Clear();
 				failed = true;
+				Live = null;
 			}
+			FramePerf.Add(FramePerf.Part.Traffic, started);
 		}
 
-		/// <summary>The day's clock now: the room's (the host's race clock; alone, this machine's), from the hour the race started.</summary>
-		private double SimNow()
+		private void Draw(double now, double cx, double cz)
 		{
-			double local = LocalSim();
-			return room != null ? room.ClockOf(local) : local;
-		}
-
-		/// <summary>This machine's own day clock: its race's, from the hour it started, moved on with the sky's debug skip.</summary>
-		private double LocalSim()
-		{
-			return TrafficDay.SimTime(startHour, tm.TimeSinceRaceStart + Sky.Skipped);
-		}
-
-		private void Step()
-		{
-			CarControllerNew car = tm.playerCarController;
-			if (car == null)
-			{
-				return;
-			}
-			double w = SimNow();
-			WarmPool();
-			Origin.World(car.transform.position, out double cx, out double cz);
 			double mx = cx - chosenX, mz = cz - chosenZ;
 			if (Time.unscaledTime >= nextChoose || mx * mx + mz * mz > 150.0 * 150.0)
 			{
 				nextChoose = Time.unscaledTime + ChooseEvery;
 				chosenX = cx;
 				chosenZ = cz;
-				Choose(w, cx, cz);
+				Choose(cx, cz);
 			}
-			foreach (View v in live.Values)
+			long drew = System.Diagnostics.Stopwatch.GetTimestamp();
+			foreach (View v in drawn.Values)
 			{
 				v.Seen = false;
 			}
 			drawnMoving = drawnParked = lit = 0;
 			float dt = Time.deltaTime;
 			bool lights = Sky.LightsOn;
-			// The physics cars are the nearest: theirs are the first headlights.
-			PhysicsLights(lights);
 			foreach (int c in chosen)
 			{
-				if (!live.TryGetValue(c, out View v))
+				if (!drawn.TryGetValue(c, out View v))
 				{
 					v = Take(c);
-					live[c] = v;
+					drawn[c] = v;
 				}
 				v.Seen = true;
-				if (!Draw(v, c, w, dt))
+				if (standing.ContainsKey(c))
+				{
+					// A contact car standing: its body is drawn, its copy hidden until it goes back.
+					if (v.Go.activeSelf)
+					{
+						v.Go.SetActive(false);
+					}
+					continue;
+				}
+				if (remote.TryGetValue(c, out TrafficBody standIn) && standIn != null)
+				{
+					// Another machine has its body: its stand-in is drawn, its copy hidden.
+					if (v.Go.activeSelf)
+					{
+						v.Go.SetActive(false);
+					}
+					drawnMoving++;
+					continue;
+				}
+				if ((bodies.TryGetValue(c, out TrafficBody body) || waying.TryGetValue(c, out body)) && body != null)
+				{
+					// A physics car: its body is drawn, its copy hidden (and its box with it) until the body is let go.
+					if (v.Go.activeSelf)
+					{
+						v.Go.SetActive(false);
+					}
+					bool beam = lights && lit < MostLit;
+					body.Headlamp(beam);
+					lit += beam ? 1 : 0;
+					drawnMoving++;
+					continue;
+				}
+				if (!Place(v, c, now, cx, cz, dt))
 				{
 					v.Go.SetActive(false);
 					continue;
 				}
 				// The nearest moving cars' headlights (the chosen list is nearest first).
-				bool on = lights && v.Light != null && chosenMoving.Contains(c) && lit < MostLit && v.Go.activeSelf;
+				bool on = lights && v.Light != null && v.LastKind == TrafficLive.Driving && lit < MostLit && v.Go.activeSelf;
 				if (on)
 				{
 					lit++;
@@ -796,7 +979,7 @@ namespace HalfGripOpenWorld
 				}
 			}
 			gone.Clear();
-			foreach (KeyValuePair<int, View> kv in live)
+			foreach (KeyValuePair<int, View> kv in drawn)
 			{
 				if (!kv.Value.Seen)
 				{
@@ -805,126 +988,42 @@ namespace HalfGripOpenWorld
 			}
 			foreach (int c in gone)
 			{
-				Give(live[c]);
-				live.Remove(c);
+				Give(drawn[c]);
+				drawn.Remove(c);
 			}
-			// Contact physics: a drawn car the player is about to touch becomes a loose car.
-			Contact(w);
-			BuildMovers();
+			drawMs = drawMs * 0.95f + 0.05f * (float)((System.Diagnostics.Stopwatch.GetTimestamp() - drew) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
 			if (Mod.ShowCoords.Value)
 			{
-				double hour = 3.0 + w / 100.0;
-				hour -= Math.Floor(hour / 24.0) * 24.0;
-				Status = "traffic: " + drawnMoving + " moving and " + drawnParked + " parked drawn, " + lit + " lit, chosen in " + chooseMs.ToString("0.0") + " ms (" + (day.Weekend ? "a weekend" : "a weekday") + ", "
-					+ ((int)hour).ToString("00") + ":" + ((int)((hour - Math.Floor(hour)) * 60.0)).ToString("00") + ")"
-					+ (late.MadeLate + late.Retired > 0 ? "; late " + late.Count + " (made " + late.MadeLate + ", caught up " + late.CaughtUp + ", hidden " + late.HiddenCount + ", retired " + late.Retired + ")" : "")
-					+ PhysicsStatus();
+				Schedules p = live.Today;
+				Status = "traffic: " + TrafficLive.Clock(live.M.Now) + " on a " + (p.Weekend ? "weekend day" : "weekday") + (live.DayIndex > 0 ? " (day " + (live.DayIndex + 1) + ")" : "") + ", " + live.DrivingNow + " driving (" + live.MicroNow + " near), "
+					+ live.ParkedNow + " parked; drawn " + drawnMoving + " moving, " + drawnParked + " parked, " + lit + " lit; simulation " + live.StepMs.ToString("0.00")
+					+ " ms a second, choosing " + chooseMs.ToString("0.0") + " ms, drawing " + drawMs.ToString("0.00") + " ms a frame" + PhysicsStatus() + (followText != null ? "\n" + followText : "");
+			}
+			else
+			{
+				Status = null;
 			}
 		}
 
-		/// <summary>The cars to draw: every car's place now, the nearest within reach (moving ones weighted nearer), at most <see cref="MostDrawn"/>.</summary>
-		private void Choose(double w, double cx, double cz)
+		/// <summary>The cars to draw: every car's last pose, the nearest within reach (moving ones weighted nearer), at most <see cref="MostDrawn"/>.</summary>
+		private void Choose(double cx, double cz)
 		{
-			System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
-			// Physics cars out of reach (or at their trip's end) go back on their timetables first, so they are chosen as drawn cars now.
-			Bubble(w, cx, cz);
-			LearnRest();
+			long started = System.Diagnostics.Stopwatch.GetTimestamp();
 			near.Clear();
-			int n = day.Cars.Count;
-			for (int c = 0; c < n; c++)
+			for (int c = 0; c < live.Count; c++)
 			{
-				TrafficDay.Car car = day.Cars[c];
-				// A car that stays at home all day (most of them) is skipped when its home is far off, without working out its day.
-				double hx = car.Home.X - cx, hz = car.Home.Z - cz;
-				if (car.Legs.Count == 0 && hx * hx + hz * hz > (ParkedReach + 60.0) * (ParkedReach + 60.0))
+				byte k = live.Where(c, out double x, out double z);
+				if (k == TrafficLive.None)
 				{
 					continue;
 				}
-				if (IsPhysical(c))
-				{
-					continue;
-				}
-				TrafficDay.Place at = late.At(c, w, out bool hidden);
-				if (hidden)
-				{
-					continue;
-				}
-				if (at.State == TrafficDay.State.Driving && AnyBodies && HoldBackFromPhysics(c, at, w))
-				{
-					// It stays in its space while a physics car stands where it would pull out.
-					at = late.At(c, w, out hidden);
-					if (hidden)
-					{
-						continue;
-					}
-				}
-				double x, z;
-				float reach;
-				bool moving = at.State == TrafficDay.State.Driving;
-				if (moving)
-				{
-					if (at.InTunnel)
-					{
-						continue;
-					}
-					x = at.X;
-					z = at.Z;
-					reach = MovingReach;
-				}
-				else if (at.State == TrafficDay.State.Parked)
-				{
-					TrafficParking.Spot spot = parking.Parked(c, at.Leg);
-					if (spot.Away)
-					{
-						continue;
-					}
-					x = spot.X;
-					z = spot.Z;
-					reach = ParkedReach;
-				}
-				else
-				{
-					continue;
-				}
-				double dx = x - cx, dz = z - cz;
-				double d2 = dx * dx + dz * dz;
+				bool moving = k == TrafficLive.Driving;
+				float reach = moving ? MovingReach : ParkedReach;
+				double dx = x - cx, dz = z - cz, d2 = dx * dx + dz * dz;
 				if (d2 < (double)reach * reach)
 				{
-					if (moving && AnyBodies)
-					{
-						// The day doesn't know a physics car is held up: a drawn car where one is is hidden until out of sight.
-						parking.Drawn(c, at, out double px, out double pz, out double _, out double _);
-						if (HideUnderPhysics(c, px, pz, at.Hx, at.Hz, Math.Min(40.0, Math.Max(0.0, at.Speed) * 1.5), w))
-						{
-							continue;
-						}
-					}
 					near.Add(((float)Math.Sqrt(d2) * (moving ? MovingWeight : 1f), c, moving));
-					if (late.Count > 0)
-					{
-						// Guarded where it is drawn (pulling out of a lot's bay is off its lane).
-						double gx = x, gz = z;
-						if (moving)
-						{
-							parking.Drawn(c, at, out gx, out gz, out double _, out double _);
-						}
-						nearCars.Add(new TrafficLate.Near { Car = c, X = gx, Z = gz, Hx = at.Hx, Hz = at.Hz, Moving = moving, Distance = Math.Sqrt(d2) });
-					}
 				}
-			}
-			if (late.Count > 0)
-			{
-				// A late car would be drawn overlapping another: the farther of the two is hidden until it catches up.
-				if (late.Guard(nearCars, w) > 0)
-				{
-					near.RemoveAll(e => late.TryGet(e.car, out TrafficLate.Entry le) && le.Hidden);
-				}
-				nearCars.Clear();
-				// Late and hidden cars that can't be seen, where they are drawn or where the day has them, catch up in the background (in a
-				// room late cars only on the host, out of every player's sight, and sent to everybody; hidden ones here).
-				playerX = cx;
-				playerZ = cz;
-				SendCaughtUp(late.Settle(w, Seen, room.IsHost), w);
 			}
 			near.Sort((a, b) => a.d != b.d ? a.d.CompareTo(b.d) : a.car.CompareTo(b.car));
 			chosen.Clear();
@@ -937,126 +1036,73 @@ namespace HalfGripOpenWorld
 					chosenMoving.Add(near[k].car);
 				}
 			}
-			// The nearest driving cars within reach become physics cars.
-			MakePhysical(w, cx, cz);
-			chooseMs = (float)watch.Elapsed.TotalMilliseconds;
+			chooseMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
 		}
 
-		/// <summary>
-		/// Whether car <paramref name="c"/> at <paramref name="at"/> could be seen: within the drawn reach of the player, on a loaded tile; on
-		/// a room's host, also within it of any other player (whose tiles it doesn't know).
-		/// </summary>
-		private bool Seen(int c, TrafficDay.Place at)
+		/// <summary>Puts car <paramref name="c"/> where the traffic has it now; false if it is not to be seen (away, in a tunnel, no ground under it).</summary>
+		private bool Place(View v, int c, double now, double cx, double cz, float dt)
 		{
-			double x = at.X, z = at.Z;
-			float reach = MovingReach;
-			if (at.State == TrafficDay.State.Parked)
+			byte kind = live.Pose(c, now, out double x, out double z, out double hx, out double hz, out double y);
+			if (kind == TrafficLive.None)
 			{
-				TrafficParking.Spot spot = parking.Parked(c, at.Leg);
-				if (spot.Away)
-				{
-					return false;
-				}
-				x = spot.X;
-				z = spot.Z;
-				reach = ParkedReach;
-			}
-			if (OthersNear(x, z, reach))
-			{
-				return true;
-			}
-			double dx = x - playerX, dz = z - playerZ;
-			if (dx * dx + dz * dz > (double)reach * reach)
-			{
+				v.LastKind = TrafficLive.None;
+				v.LastX = double.NaN;
 				return false;
 			}
-			return Streamer.Instance != null && Streamer.Instance.IsLoadedAt(x, z);
-		}
-
-		/// <summary>Puts car <paramref name="c"/> where its day says now; false if it is not to be seen (away, in a tunnel).</summary>
-		private bool Draw(View v, int c, double w, float dt)
-		{
-			TrafficDay.Place at = late.At(c, w, out bool hidden);
-			if (hidden)
+			double dx = x, dz = z, dhx = hx, dhz = hz;
+			bool moving = kind == TrafficLive.Driving;
+			double ex = dx - cx, ez = dz - cz;
+			bool shadows = ex * ex + ez * ez < (double)ShadowAt * ShadowAt;
+			Shadows(v, shadows);
+			Lamps(v, kind == TrafficLive.Driving);
+			double refY = double.IsNaN(y) ? WorldGen.Height(dx, dz) : y;
+			if (!moving)
 			{
-				return false;
+				// Parked: stood once where it is (it hangs from the world's root, which an origin shift moves with the world).
+				if (v.PlacedX != dx || v.PlacedZ != dz || !v.Go.activeSelf)
+				{
+					if (!Stand(v, dx, dz, refY, dhx, dhz))
+					{
+						v.PlacedX = double.NaN;
+						return false;
+					}
+					v.PlacedX = dx;
+					v.PlacedZ = dz;
+				}
+				drawnParked++;
 			}
-			if (at.State == TrafficDay.State.Driving && AnyBodies && HoldBackFromPhysics(c, at, w))
+			else
 			{
-				// Checked every frame as well as at the choice: a car sets off between choices.
-				at = late.At(c, w, out hidden);
-				if (hidden)
+				v.PlacedX = double.NaN;
+				if (!Stand(v, dx, dz, refY, dhx, dhz))
 				{
 					return false;
 				}
-			}
-			if (at.State == TrafficDay.State.Driving)
-			{
-				if (at.InTunnel)
-				{
-					return false;
-				}
-				// On its path, or pulling out of its space at the start of a trip and into one at the end (TrafficParking.Drawn).
-				parking.Drawn(c, at, out double x, out double z, out double hx, out double hz);
-				double roadY = at.Y + Network.Lift;
-				v.ParkedLeg = int.MinValue;
-				Lamps(v, true);
-				if (!Pose(v, x, z, roadY, hx, hz))
-				{
-					return false;
-				}
-				// The wheels turn with the distance it is drawn moving (pulling in or out, the day holds it still on its lane), backwards
-				// when it moves backwards; a jump (a body of the pool given another car) turns nothing.
-				double mx = double.IsNaN(v.LastX) ? 0.0 : x - v.LastX, mz = double.IsNaN(v.LastX) ? 0.0 : z - v.LastZ;
+				// The wheels turn with the distance it is drawn moving, backwards when it moves backwards; a jump turns nothing.
+				double mx = double.IsNaN(v.LastX) ? 0.0 : dx - v.LastX, mz = double.IsNaN(v.LastX) ? 0.0 : dz - v.LastZ;
 				double moved = Math.Sqrt(mx * mx + mz * mz);
 				if (moved > 5.0 + 80.0 * dt)
 				{
 					moved = 0.0;
 				}
-				v.LastX = x;
-				v.LastZ = z;
-				float roll = (float)(mx * hx + mz * hz >= 0.0 ? moved : -moved);
+				float roll = (float)(mx * dhx + mz * dhz >= 0.0 ? moved : -moved);
 				v.Spin = Mathf.Repeat(v.Spin + roll / v.Look.WheelRadius * Mathf.Rad2Deg, 360f);
 				Spin(v);
-				DrawnMover(c, at, x, z, hx, hz);
 				drawnMoving++;
-				return true;
 			}
-			if (at.State != TrafficDay.State.Parked)
-			{
-				return false;
-			}
-			// Parked: lamps off.
-			v.LastX = double.NaN;
-			Lamps(v, false);
-			if (v.ParkedLeg != at.Leg || !v.Placed)
-			{
-				TrafficParking.Spot spot = parking.Parked(c, at.Leg);
-				if (spot.Away)
-				{
-					return false;
-				}
-				// Placed once: it hangs from the world's root, which an origin shift moves, so it stays where it is in the world.
-				v.ParkedLeg = at.Leg;
-				v.Placed = Pose(v, spot.X, spot.Z, WorldGen.Height(spot.X, spot.Z), spot.Hx, spot.Hz);
-				if (!v.Placed)
-				{
-					return false;
-				}
-			}
-			if (!v.Go.activeSelf)
-			{
-				v.Go.SetActive(true);
-			}
-			drawnParked++;
+			v.LastX = dx;
+			v.LastZ = dz;
+			v.LastHx = dhx;
+			v.LastHz = dhz;
+			v.LastKind = kind;
 			return true;
 		}
 
 		/// <summary>
-		/// Puts the car's middle at world (x, z) facing (hx, hz), standing on what is under its front and back wheels (looked for down from
-		/// a little over <paramref name="refY"/>, the road's line or the ground), pitched to them; false if nothing is under it yet.
+		/// Puts the car's middle at world (x, z) facing (hx, hz), standing on what is under its front and back wheels (looked for down from a
+		/// little over <paramref name="refY"/>, the road's height or the ground), pitched to them; false if nothing is under it yet.
 		/// </summary>
-		private bool Pose(View v, double x, double z, double refY, double hx, double hz)
+		private bool Stand(View v, double x, double z, double refY, double hx, double hz)
 		{
 			float len = (float)Math.Sqrt(hx * hx + hz * hz);
 			Vector3 fwd = len > 1e-4f ? new Vector3((float)(hx / len), 0f, (float)(hz / len)) : Vector3.forward;
@@ -1079,19 +1125,19 @@ namespace HalfGripOpenWorld
 				yb = yf;
 				ob = of;
 			}
-			Rest rest = v.Look.Rest;
+			Rest r = v.Look.Rest;
 			Vector3 at;
 			Quaternion turn;
-			if (rest != null && rest.Ok)
+			if (r != null && r.Ok)
 			{
 				// Standing as the physics car will: the game's springs read a surface's offset (the ground's, the verges' and tracks' -0.1) as
 				// that much more length, so the car sits lower there; at its rest height over the ground and pitched as at rest.
-				yf += of * rest.Sink;
-				yb += ob * rest.Sink;
+				yf += of * r.Sink;
+				yb += ob * r.Sink;
 				float slope = Mathf.Atan2(yf - yb, axle * 2f) * Mathf.Rad2Deg;
 				Quaternion ground = Quaternion.LookRotation(fwd, Vector3.up) * Quaternion.Euler(-slope, 0f, 0f);
-				turn = ground * Quaternion.Euler(-rest.PitchDeg, 0f, 0f);
-				at = new Vector3(mid.x, (yf + yb) * 0.5f, mid.z) + ground * new Vector3(0f, rest.Height, 0f);
+				turn = ground * Quaternion.Euler(-r.PitchDeg, 0f, 0f);
+				at = new Vector3(mid.x, (yf + yb) * 0.5f, mid.z) + ground * new Vector3(0f, r.Height, 0f);
 			}
 			else
 			{
@@ -1145,11 +1191,159 @@ namespace HalfGripOpenWorld
 			}
 		}
 
-		private void Spin(View v)
+		/// <summary>A near car casts its body's own shadows; a far one none (only when that changes).</summary>
+		private static void Shadows(View v, bool on)
+		{
+			if (v.Shadows == on)
+			{
+				return;
+			}
+			v.Shadows = on;
+			for (int i = 0; i < v.Renderers.Length; i++)
+			{
+				v.Renderers[i].shadowCastingMode = on ? v.Look.ShadowModes[i] : UnityEngine.Rendering.ShadowCastingMode.Off;
+			}
+		}
+
+		private static void Spin(View v)
 		{
 			for (int i = 0; i < v.Wheels.Length; i++)
 			{
 				v.Wheels[i].localRotation = Quaternion.AngleAxis(v.Spin, v.Look.Axles[i]) * v.WheelRest[i];
+			}
+		}
+
+		// ---- the follow-car key -------------------------------------------------------------------------------------------------
+
+		private string followText;
+
+		/// <summary>
+		/// The follow-car key (with ShowCoords): picks the driving car nearest the player (again: the next nearest), and from then on the
+		/// overlay shows its day, what it is doing and how far off it is, however far it goes. Shift with it lets go.
+		/// </summary>
+		private void Follow(double now)
+		{
+			if (Mod.FollowCarKey != null && Mod.FollowCarKey.Down && Mod.ShowCoords.Value)
+			{
+				if (GameInput.GetKey(KeyCode.LeftShift) || GameInput.GetKey(KeyCode.RightShift))
+				{
+					following = -1;
+				}
+				else
+				{
+					following = NearestDriving(following);
+				}
+			}
+			if (following < 0 || !Mod.ShowCoords.Value)
+			{
+				followText = null;
+				return;
+			}
+			byte k = live.Where(following, out double x, out double z);
+			double dx = x - live.PlayerX, dz = z - live.PlayerZ;
+			followText = "following " + live.Describe(following) + (k != TrafficLive.None ? "\n  " + (Math.Sqrt(dx * dx + dz * dz) / 3.3).ToString("0") + " m off at " + x.ToString("0") + ", " + z.ToString("0") : "\n  out of sight");
+		}
+
+		/// <summary>The driving car nearest the player, past <paramref name="after"/> if that is one (so pressing again steps outwards).</summary>
+		private int NearestDriving(int after)
+		{
+			double afterD = -1.0;
+			if (after >= 0 && live.Where(after, out double ax, out double az) == TrafficLive.Driving)
+			{
+				afterD = (ax - live.PlayerX) * (ax - live.PlayerX) + (az - live.PlayerZ) * (az - live.PlayerZ);
+			}
+			int best = -1;
+			double bestD = double.MaxValue;
+			for (int c = 0; c < live.Count; c++)
+			{
+				if (live.Where(c, out double x, out double z) != TrafficLive.Driving || c == after)
+				{
+					continue;
+				}
+				double d = (x - live.PlayerX) * (x - live.PlayerX) + (z - live.PlayerZ) * (z - live.PlayerZ);
+				if (d > afterD && d < bestD)
+				{
+					best = c;
+					bestD = d;
+				}
+			}
+			return best;
+		}
+
+		// ---- the map overlay ----------------------------------------------------------------------------------------------------
+
+		/// <summary>The map overlay's picture of the whole world (one pixel 125 units), made again every half second while it shows.</summary>
+		private Texture2D map;
+		private Color32[] mapPixels;
+		private float nextMap;
+		private const int MapSize = 256;
+
+		/// <summary>
+		/// With Debug.TrafficMap (and ShowCoords): every car in the world on a map in the top right, as the simulation has it however far off:
+		/// moving cars green, cars standing in a queue or held at a junction red, the micro's round the player white, the player a yellow
+		/// cross. What the plan calls the world perceived and measured carrying on outside view.
+		/// </summary>
+		private void OnGUI()
+		{
+			if (live == null || !Mod.ShowCoords.Value || !Mod.TrafficMap.Value || Event.current.type != EventType.Repaint)
+			{
+				return;
+			}
+			if (map == null)
+			{
+				map = new Texture2D(MapSize, MapSize, TextureFormat.RGBA32, false) { filterMode = FilterMode.Point, hideFlags = HideFlags.HideAndDontSave, wrapMode = TextureWrapMode.Clamp };
+				mapPixels = new Color32[MapSize * MapSize];
+			}
+			if (Time.unscaledTime >= nextMap)
+			{
+				nextMap = Time.unscaledTime + 0.5f;
+				PaintMap();
+			}
+			float side = Mathf.Min(360f, Screen.height * 0.4f);
+			GUI.DrawTexture(new Rect(Screen.width - side - 10f, 10f, side, side), map);
+		}
+
+		private void PaintMap()
+		{
+			Color32 back = new Color32(0, 0, 0, 150);
+			for (int i = 0; i < mapPixels.Length; i++)
+			{
+				mapPixels[i] = back;
+			}
+			double scale = MapSize / (2.0 * WorldGen.Half);
+			for (int c = 0; c < live.Count; c++)
+			{
+				byte k = live.Where(c, out double x, out double z);
+				if (k != TrafficLive.Driving)
+				{
+					continue;
+				}
+				Meso.Vehicle v = live.M.Cars[c];
+				Micro.Agent a = live.Mi.Agents[c];
+				bool held = a != null ? a.V < Micro.Standing : v.HeldSince >= 0.0;
+				Color32 col = a != null ? new Color32(255, 255, 255, 255) : held ? new Color32(255, 60, 40, 255) : new Color32(60, 230, 90, 255);
+				if (a != null && held)
+				{
+					col = new Color32(255, 160, 150, 255);
+				}
+				Dot((int)((x + WorldGen.Half) * scale), (int)((z + WorldGen.Half) * scale), col);
+			}
+			int px = (int)((live.PlayerX + WorldGen.Half) * scale), pz = (int)((live.PlayerZ + WorldGen.Half) * scale);
+			Color32 me = new Color32(255, 230, 0, 255);
+			for (int d = -3; d <= 3; d++)
+			{
+				Dot(px + d, pz, me);
+				Dot(px, pz + d, me);
+			}
+			map.SetPixels32(mapPixels);
+			map.Apply(false);
+		}
+
+		private void Dot(int x, int y, Color32 c)
+		{
+			if (x >= 0 && y >= 0 && x < MapSize && y < MapSize)
+			{
+				mapPixels[y * MapSize + x] = c;
 			}
 		}
 
@@ -1161,8 +1355,8 @@ namespace HalfGripOpenWorld
 			View v = spare[look].Count > 0 ? spare[look].Pop() : Make(look);
 			v.Car = car;
 			v.LastX = double.NaN;
-			v.Placed = false;
-			v.ParkedLeg = int.MinValue;
+			v.LastKind = TrafficLive.None;
+			v.PlacedX = double.NaN;
 			if (v.Paint != paint)
 			{
 				v.Paint = paint;
@@ -1193,12 +1387,11 @@ namespace HalfGripOpenWorld
 
 		private void Clear()
 		{
-			ClearPhysics();
-			foreach (View v in live.Values)
+			foreach (View v in drawn.Values)
 			{
 				Give(v);
 			}
-			live.Clear();
+			drawn.Clear();
 			chosen.Clear();
 			chosenMoving.Clear();
 		}
@@ -1221,7 +1414,6 @@ namespace HalfGripOpenWorld
 			rb.useGravity = false;
 			rb.interpolation = RigidbodyInterpolation.None;
 			Transform[] all = body.GetComponentsInChildren<Transform>(true);
-			// In the same order as the template's (the copy has its hierarchy), each starting with its root.
 			Transform[] wheels = new Transform[look.Wheels.Length];
 			Quaternion[] rest = new Quaternion[look.Wheels.Length];
 			for (int i = 0; i < wheels.Length; i++)
@@ -1262,8 +1454,14 @@ namespace HalfGripOpenWorld
 		private void OnDestroy()
 		{
 			Status = null;
-			// What came for this race and was not read is of no use to the next.
-			TrafficRoom.Take();
+			Live = null;
+			room?.Detach();
+			room = null;
+			TrafficRoom.DropAll();
+			if (map != null)
+			{
+				Destroy(map);
+			}
 		}
 	}
 }

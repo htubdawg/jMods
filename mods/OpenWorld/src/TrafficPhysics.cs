@@ -7,314 +7,847 @@ using UnityEngine;
 namespace HalfGripOpenWorld
 {
 	/// <summary>
-	/// Stage 3 of the traffic plan, the physics cars: within <see cref="PhysicsReach"/> of the player a driving car of the day stops being
-	/// a drawn body and becomes the game's own enemy car (its physics, damage, smoke and wreck) with our driver
-	/// (<see cref="TrafficBody"/>, its arithmetic in <see cref="TrafficDrive"/>): it follows its leg, queues behind the car in front, gives
-	/// way at junctions, can be pushed, shot and wrecked. Past <see cref="PhysicsLeave"/>, or on the last stretch of its trip, it goes back
-	/// on its timetable through the lateness ledger (<see cref="TrafficLate"/>), late by what held it up, so no traffic is used up; a
-	/// wreck, or a car knocked off its road, is retired from the day.
+	/// Part of <see cref="TrafficCars"/>: physics cars (the rework's phase 5; the standing decision: every moving car near a player a physics
+	/// car). The nearest micro cars drawn near the player (at most <see cref="Mod.TrafficPhysics"/>, within <see cref="PhysicsNear"/>) become
+	/// the game's enemy car woken without its AI or guns, driven by code: each stays its micro agent (<see cref="MicroPhysics"/>), so it
+	/// decides as every other car does, but the micro reads where it is and how fast it goes back from the body each frame. Its pedals are
+	/// worked from the driver's acceleration and its steering follows the way ahead (<see cref="Micro.WayAhead"/>). Nothing is reconciled:
+	/// pushed back, slowed on a hill or held up by the player, it is where it is and the cars behind see it there.
 	///
-	/// In a room (stage 4, the room's part of this class in <c>TrafficShared.cs</c>, and <see cref="TrafficRoom"/>) a car is made physical only once the
-	/// room's host grants it to this machine (alone, at once), goes back through the room (its entry sent), and is handed to another
-	/// player who is clearly nearer to it; cars other machines drive are stand-ins here.
+	/// <para>A body knocked off its line finds its way back to it at a crawl (<see cref="Micro.RejoinAim"/>), backing round if it must. One
+	/// wrecked, on its side or stuck off its line leaves the day (its household goes without it) and stays where it is as a loose car on its
+	/// brakes until the player is well away. One the player drives away from is let go past <see cref="PhysicsFar"/>: its
+	/// drawn copy takes over where it is. A body is never put down where it would be in another car.</para>
+	///
+	/// <para>The body's making, the warm pool, the skin, the lamps and the tyre marks' guards are carried over from the old traffic on
+	/// <c>traffic-test-branch</c> (each of its guards fixed something the owner saw); its timetable logic is not (there is none now).</para>
 	/// </summary>
 	internal sealed partial class TrafficCars
 	{
-		/// <summary>A driving car this near the player (units, about 90 m) becomes a physics car; one this far goes back on its timetable.</summary>
-		private const float PhysicsReach = 300f, PhysicsLeave = 400f;
+		/// <summary>Within this of the player (units, about 90 m) the nearest micro cars become physics cars; past <see cref="PhysicsFar"/> they are let go.</summary>
+		private const float PhysicsNear = 300f, PhysicsFar = 400f;
+		/// <summary>A loose car (gone from the day, not a wreck) is taken away once the player is this far from it: past what the fog lets the player
+		/// see (<see cref="Micro.Sight"/>), so no car vanishes in sight (PLAN.md: no car is ever hidden).</summary>
+		private const float LooseGone = (float)Micro.Sight + 100f;
+		/// <summary>How often cars are made physics cars (seconds).</summary>
+		private const float TakeEvery = 0.2f;
+		/// <summary>Bodies kept woken and spare ahead of need (topped up one a frame).</summary>
+		private const int WarmBodies = 3;
 
-		private readonly Dictionary<int, TrafficBody> physical = new Dictionary<int, TrafficBody>();
+		private readonly Dictionary<int, TrafficBody> bodies = new Dictionary<int, TrafficBody>();
+		/// <summary>
+		/// The physics cars driving their way out of a spot or into one (<see cref="Manoeuvre"/>, on its clock, <see cref="TrafficBody.OnWay"/>),
+		/// or pulled up at their stop waiting to drive in: not yet (or no longer) bodies the micro reads, since a body at the kerb would be
+		/// astray from its line. A way out ends with the body taken by the micro (<see cref="Micro.TakeBody"/>), a way in with it let go to
+		/// the drawn parked car.
+		/// </summary>
+		private readonly Dictionary<int, TrafficBody> waying = new Dictionary<int, TrafficBody>();
+		private readonly List<int> wayDone = new List<int>();
 		private readonly Stack<TrafficBody> bodySpare = new Stack<TrafficBody>();
-		private readonly List<TrafficBody> wrecks = new List<TrafficBody>();
-		private readonly List<TrafficBody> bodyList = new List<TrafficBody>();
-		private readonly List<int> leaving = new List<int>();
+		private readonly List<TrafficBody> loose = new List<TrafficBody>();
+		private readonly List<int> letGo = new List<int>();
+		private readonly List<(float d, int car)> candidates = new List<(float, int)>();
 		private readonly Dictionary<(int, int), CarSkin> skins = new Dictionary<(int, int), CarSkin>();
-		/// <summary>The drawn moving cars this frame (for the physics cars' drivers), then with the physics cars, prepared.</summary>
-		private readonly List<TrafficDrive.Mover> drawnMovers = new List<TrafficDrive.Mover>();
-		internal readonly List<TrafficDrive.Mover> Movers = new List<TrafficDrive.Mover>();
-		internal readonly List<TrafficDrive.Obstacle> Obstacles = new List<TrafficDrive.Obstacle>();
+		private readonly Dictionary<int, (double sum, int n)> restHeight = new Dictionary<int, (double, int)>();
 		private GameObject bodyHolder;
+		private TrafficBody warming;
 		private bool physicsFailed;
-		/// <summary>Counts for the log and the overlay: made physical, gone back on time, gone back late, retired (wrecked or knocked off), hidden for being where a physics car is.</summary>
-		private int madePhysical, backOnTime, backLate, retiredWrecked, retiredOff, hiddenByPhysics, heldBack;
+		private float nextTake;
+		private int madeFrame = -1, madePhysical, lostToDay;
 
-		internal TrafficDay Day => day;
+		private int MostPhysics => physicsFailed || Mod.TrafficPhysics == null ? 0 : Math.Max(0, Mod.TrafficPhysics.Value);
 
-		/// <summary>The day's clock now (for the drivers, in FixedUpdate).</summary>
-		internal double Now => day != null && tm != null ? SimNow() : 0.0;
+		/// <summary>The contact physics: at most this many drawn cars made real a moment before the player touches them, apart from <see cref="MostPhysics"/>.</summary>
+		private int MostLoose => physicsFailed || Mod.TrafficLoose == null ? 0 : Math.Max(0, Mod.TrafficLoose.Value);
 
-		private int MostPhysics => physicsFailed ? 0 : Math.Max(0, Mod.TrafficPhysics.Value);
+		/// <summary>An untouched contact car goes back to being drawn once the player is this far (units, about 18 m).</summary>
+		private const double LooseLeave = 60.0;
 
-		/// <summary>Contact physics: at most this many loose cars (drawn cars made real a moment before the player touches them), apart from <see cref="MostPhysics"/>.</summary>
-		private int MostLoose => physicsFailed ? 0 : Math.Max(0, Mod.TrafficLoose.Value);
-
-		/// <summary>An untouched loose car goes back to being drawn once the player is this far (units, about 18 m); a touched one is retired once the player is this far (about 150 m, past where parked cars are drawn).</summary>
-		private const double LooseLeave = 60.0, LooseGone = 500.0;
+		/// <summary>Bodies kept beyond <see cref="MostLoose"/> for knocked parked cars lying where they ended up (they don't count against it).</summary>
+		private const int MostKnocked = 12;
 
 		/// <summary>The player's car as a box for the touch test (half length and half width, units: the game's cars are about 14 by 5.3).</summary>
 		private const double PlayerHalfLength = 7.5, PlayerHalfWidth = 2.7;
 
 		/// <summary>
-		/// The touch test's margin (units). Small: a car driving down a narrow street passes the cars at its kerb about half a unit off
-		/// (lane middle to a kerb car's 5.8), and must not make each one loose; the sweep along the velocity gives the warning ahead.
+		/// The touch test's margin (units). Small: a car driving down a narrow street passes the cars at its kerb about half a unit off, and
+		/// must not make each one loose; the sweep along the velocity gives the warning ahead.
 		/// </summary>
 		private const double TouchMargin = 0.2;
 
-		/// <summary>Cars claimed to be loose, not yet granted (on a room's client the grant is a round trip away).</summary>
-		private readonly HashSet<int> looseWanted = new HashSet<int>();
-		private readonly List<int> looseDrop = new List<int>();
-		/// <summary>Counts for the overlay: loose cars made, gone back untouched, retired touched.</summary>
-		private int madeLoose, looseBack, looseRetired;
-		/// <summary>The frame a physics car's body was last made (at most one a frame: each is an Instantiate and the game's Awakes).</summary>
-		private int madeFrame = -1;
+		/// <summary>The contact cars made standing (parked, or driving out of a spot or into one), their cars held still (<see cref="TrafficLive.Freeze"/>).</summary>
+		private readonly Dictionary<int, TrafficBody> standing = new Dictionary<int, TrafficBody>();
+		private readonly List<int> standingDone = new List<int>();
+		/// <summary>For the overlay: contact cars made, gone back untouched, knocked out of their day.</summary>
+		private int madeLoose, looseBack, looseKnocked;
 
-		/// <summary>How many of the physics cars here are loose.</summary>
-		private int LooseCount
+		/// <summary>The physics cars proper (not the contact cars driving on their brakes).</summary>
+		private int PhysicsCount
 		{
 			get
 			{
 				int n = 0;
-				foreach (TrafficBody b in physical.Values)
+				foreach (TrafficBody b in bodies.Values)
 				{
-					n += b != null && b.Loose ? 1 : 0;
+					n += b != null && !b.Contact ? 1 : 0;
+				}
+				return n + waying.Count;
+			}
+		}
+
+		/// <summary>How many contact cars there are now (standing, or driving on their brakes).</summary>
+		private int ContactCount
+		{
+			get
+			{
+				int n = 0;
+				foreach (TrafficBody b in standing.Values)
+				{
+					n += b != null && !b.Touched ? 1 : 0;
+				}
+				foreach (TrafficBody b in bodies.Values)
+				{
+					n += b != null && b.Contact ? 1 : 0;
 				}
 				return n;
 			}
 		}
 
-		/// <summary>Whether car <paramref name="c"/> is a physics car now, here or another machine's stand-in (not drawn by stage 2).</summary>
-		private bool IsPhysical(int c) => physical.ContainsKey(c) || (remote.TryGetValue(c, out TrafficBody s) && s != null && s.gameObject.activeSelf);
-
-		/// <summary>Whether any physics car (here or a stand-in) is about.</summary>
-		private bool AnyBodies => physical.Count > 0 || remote.Count > 0;
-
-		/// <summary>What the bubble does with a physics car after looking at them all (the room is told after the car has left the list).</summary>
-		private enum Leave : byte { Back, Retire, Hand }
-
-		private readonly List<(int car, TrafficBody body, Leave what, TrafficRoom.Op op, ulong to)> acts = new List<(int, TrafficBody, Leave, TrafficRoom.Op, ulong)>();
+		/// <summary>Whether car <paramref name="car"/> is a physics car now (its drawn copy hidden).</summary>
+		private bool IsPhysical(int car)
+		{
+			return bodies.ContainsKey(car) || standing.ContainsKey(car) || waying.ContainsKey(car) || remote.ContainsKey(car);
+		}
 
 		/// <summary>
-		/// The bubble's going back, done before the choice: each physics car that is out of reach, on the last stretch of its trip or near a
-		/// tunnel goes back on its timetable if it can (upright, on its lane, undamaged), late by where it is on its leg; otherwise it stays
-		/// (stopped) until the player is out of reach, then is retired.
+		/// Every physics car's body read into its micro agent, before the simulation steps (the reading stands for the time the other cars are
+		/// drawn at); every loose car near the player given to the micro's drivers as a body in the road, as the player's car is (they queue
+		/// behind a wreck in their lane rather than drive through it).
 		/// </summary>
-		private void Bubble(double w, double cx, double cz)
+		private void ReadBodies(double now)
 		{
-			wrecks.RemoveAll(b => b == null);
-			if (physical.Count == 0)
+			live.OtherBodies.Clear();
+			foreach (TrafficBody b in loose)
+			{
+				if (b == null)
+				{
+					continue;
+				}
+				Micro.Reading r = b.Reading(now);
+				if (b.FromStand && (r.X - b.MadeX) * (r.X - b.MadeX) + (r.Z - b.MadeZ) * (r.Z - b.MadeZ) < 1.5 * 1.5)
+				{
+					// A parked car knocked but still in its space: not in anybody's way (a car at the kerb is near enough a lane to block it).
+					continue;
+				}
+				if (live.AnyPlayerWithin(r.X, r.Z, LooseGone))
+				{
+					// In a room, any player's: their drivers see it too (they queue behind it), and it is drawn there from this machine's states.
+					live.OtherBodies.Add(new Micro.Body { X = r.X, Z = r.Z, Hx = r.Hx, Hz = r.Hz, Vx = r.Vx, Vz = r.Vz, HalfLong = Traffic.CarLength * 0.5, HalfWide = TrafficParking.CarWide * 0.5 });
+				}
+			}
+			foreach (TrafficBody b in standing.Values)
+			{
+				if (b == null || !b.Touched)
+				{
+					continue;
+				}
+				Micro.Reading r = b.Reading(now);
+				if ((r.X - b.MadeX) * (r.X - b.MadeX) + (r.Z - b.MadeZ) * (r.Z - b.MadeZ) >= 1.5 * 1.5)
+				{
+					// Knocked out of its space: in the way of the cars on the road until it goes back.
+					live.OtherBodies.Add(new Micro.Body { X = r.X, Z = r.Z, Hx = r.Hx, Hz = r.Hz, Vx = r.Vx, Vz = r.Vz, HalfLong = Traffic.CarLength * 0.5, HalfWide = TrafficParking.CarWide * 0.5 });
+				}
+			}
+			foreach (KeyValuePair<int, TrafficBody> kv in bodies)
+			{
+				if (kv.Value != null)
+				{
+					live.Read(kv.Key, kv.Value.Reading(now - Meso.Step));
+				}
+			}
+		}
+
+		/// <summary>
+		/// After the simulation's step: each physics car given its way ahead and the driver's acceleration, or let go (its agent parked or gone
+		/// from the day, the player far off, the way into the wrap's tunnel); loose cars taken away once far; the nearest drawn cars made
+		/// physics cars.
+		/// </summary>
+		private void Bodies(double now, double cx, double cz, bool show)
+		{
+			WarmPool();
+			LearnRest();
+			letGo.Clear();
+			foreach (KeyValuePair<int, TrafficBody> kv in bodies)
+			{
+				int c = kv.Key;
+				TrafficBody b = kv.Value;
+				if (b == null)
+				{
+					// Its body was destroyed under it: the car can't drive on without one.
+					letGo.Add(c);
+					if (live.Mi.Agents[c] != null && live.DrivenHere(c))
+					{
+						live.LoseMicro(c);
+					}
+					continue;
+				}
+				Micro.Agent a = live.Mi.Agents[c];
+				Meso.Vehicle v = live.M.Cars[c];
+				Origin.World(b.Rb.position, out double x, out double z);
+				// A take waiting for the step (TrafficInputs): driven as if taken until the step says; in a room, a take another machine's beat
+				// in the same step lets it go.
+				if (a == null || !live.DrivenHere(c))
+				{
+					letGo.Add(c);
+					if (v.Mode == Meso.Mode.Gone)
+					{
+						// Knocked off its line or wrecked: out of the day, left where it is.
+						b.Loosen();
+						loose.Add(b);
+						lostToDay++;
+						Mod.Info("Traffic: car " + c + " left its day (" + (!b.Alive ? "wrecked" : b.transform.up.y <= 0.5f ? "on its side" : "stuck off its line") + ") at " + x.ToString("0") + ", " + z.ToString("0"));
+					}
+					else if (a != null && room != null && OtherWithBody(c) != 0UL && b.Alive && show)
+					{
+						// Handed on to a player nearer it, or its take lost to another machine's in the same step: a stand-in here from now on,
+						// in place, carrying on as it was going until that machine's states come.
+						ulong to = OtherWithBody(c);
+						b.ToRemote(to);
+						remote[c] = b;
+						handedOut++;
+						Mod.Info("Traffic: car " + c + " driven by " + EventLink.Name(to) + " from now on: a stand-in here");
+					}
+					else if (v.Mode == Meso.Mode.Parked && (live.PulledUp(c) || live.Manoeuvring(c)) && b.Alive)
+					{
+						// Pulled up at its stop: the body waits there and drives into its spot (Ways).
+						b.StartWay(x, z);
+						waying[c] = b;
+					}
+					else
+					{
+						// Parked out of sight of the road (away), or handed on: its drawn copy takes over.
+						HandBack(c, b, x, z);
+						Release(b);
+					}
+					continue;
+				}
+				double dx = x - cx, dz = z - cz;
+				if (b.Contact && b.Touched)
+				{
+					// A moving contact car knocked (the owner: it rejoins as a physics car does): off its brakes, its engine on, an ordinary
+					// physics car from here. Knocked off its line it finds its way back; only on its side, stuck or wrecked does it leave its day.
+					looseKnocked++;
+					Mod.Info("Traffic: contact car " + c + " knocked at " + x.ToString("0") + ", " + z.ToString("0") + ": driving on as a physics car");
+					b.Drive();
+				}
+				int n = live.Mi.WayAhead(c, 4.0, b.WayX, b.WayZ, out bool jump);
+				bool away = b.Contact ? dx * dx + dz * dz > LooseLeave * LooseLeave || MostLoose == 0 : dx * dx + dz * dz > (double)PhysicsFar * PhysicsFar;
+				if (!show || jump || away)
+				{
+					if (b.Contact)
+					{
+						looseBack++;
+						Mod.Info("Traffic: contact car " + c + " back as it was (untouched)");
+					}
+					live.GiveBody(c, x, z);
+					HandBack(c, b, x, z);
+					Release(b);
+					letGo.Add(c);
+					continue;
+				}
+				if (room != null && !b.Contact && b.Alive && !live.Handing(c))
+				{
+					// A player clearly nearer it drives it from the next step (only they have the ground loaded under it); this machine drives
+					// it until then.
+					ulong to = live.HandTo(c, x, z);
+					if (to != 0UL)
+					{
+						live.HandBody(c, to);
+						Mod.Info("Traffic: car " + c + " handed to " + EventLink.Name(to) + " (nearer to it)");
+					}
+				}
+				b.Ways = n;
+				b.Want = (float)a.A;
+				bool astray = live.Mi.IsAstray(c, out double off);
+				if (astray != b.Astray)
+				{
+					Mod.Info("Traffic: car " + c + (astray ? " knocked off its line, finding its way back" : " back on its line") + " at " + x.ToString("0") + ", " + z.ToString("0"));
+				}
+				b.Astray = astray;
+				b.Off = off;
+			}
+			foreach (int c in letGo)
+			{
+				bodies.Remove(c);
+			}
+			Ways(now, cx, cz, show);
+			StandingBubble(now, cx, cz, show);
+			for (int i = loose.Count - 1; i >= 0; i--)
+			{
+				TrafficBody b = loose[i];
+				if (b == null)
+				{
+					loose.RemoveAt(i);
+					continue;
+				}
+				Origin.World(b.Rb.position, out double x, out double z);
+				// Kept while any player could see it (in a room it is drawn on their machines from this one's states).
+				if (!show || !live.AnyPlayerWithin(x, z, LooseGone))
+				{
+					Destroy(b.gameObject);
+					loose.RemoveAt(i);
+				}
+			}
+			if (show && Time.time >= nextTake && MostPhysics > PhysicsCount)
+			{
+				nextTake = Time.time + TakeEvery;
+				TakeNearest(now, cx, cz);
+			}
+		}
+
+		/// <summary>The nearest drawn micro cars within reach made physics cars, each where and as fast as it is drawn, up to <see cref="MostPhysics"/>.</summary>
+		private void TakeNearest(double now, double cx, double cz)
+		{
+			candidates.Clear();
+			foreach (int c in live.Mi.Active)
+			{
+				Micro.Agent a = live.Mi.Agents[c];
+				if (a.Driven || IsPhysical(c) || live.Taking(c) || (a.Conn >= 0 && Lanes.Connectors[a.Conn].Turn == Lanes.Jump) || a.HoldUntil > live.Mi.T || live.Manoeuvring(c))
+				{
+					continue;
+				}
+				if (!drawn.TryGetValue(c, out View v) || !v.Go.activeSelf || v.LastKind != TrafficLive.Driving || double.IsNaN(v.LastX))
+				{
+					continue;
+				}
+				double dx = v.LastX - cx, dz = v.LastZ - cz, d2 = dx * dx + dz * dz;
+				// In a room, only the machine whose player is nearest takes a car (only its ground is loaded round it).
+				if (d2 < (double)PhysicsNear * PhysicsNear && live.NearestHere(v.LastX, v.LastZ))
+				{
+					candidates.Add(((float)Math.Sqrt(d2), c));
+				}
+			}
+			// The cars driving their way out of a spot or into one, as they are drawn (not those held still by the contact physics).
+			foreach (int c in live.WaysNow)
+			{
+				if (IsPhysical(c) || live.Frozen(c) || !drawn.TryGetValue(c, out View v) || !v.Go.activeSelf || v.LastKind != TrafficLive.Driving || double.IsNaN(v.LastX))
+				{
+					continue;
+				}
+				double dx = v.LastX - cx, dz = v.LastZ - cz, d2 = dx * dx + dz * dz;
+				// In a room, only the machine whose player is nearest takes a car (only its ground is loaded round it).
+				if (d2 < (double)PhysicsNear * PhysicsNear && live.NearestHere(v.LastX, v.LastZ))
+				{
+					candidates.Add(((float)Math.Sqrt(d2), c));
+				}
+			}
+			candidates.Sort((p, q) => p.d != q.d ? p.d.CompareTo(q.d) : p.car.CompareTo(q.car));
+			foreach ((float _, int c) in candidates)
+			{
+				if (PhysicsCount >= MostPhysics || bodySpare.Count == 0)
+				{
+					break;
+				}
+				View v = drawn[c];
+				if (Crowded(c, v))
+				{
+					continue;
+				}
+				if (live.Manoeuvring(c))
+				{
+					TakeOnWay(now, c, v);
+					continue;
+				}
+				Micro.Agent a = live.Mi.Agents[c];
+				TrafficBody b = bodySpare.Pop();
+				Wears(c, out int look, out int paint);
+				if (b.Skin != null)
+				{
+					b.Skin.ApplySkin(SkinFor(look, paint));
+				}
+				b.LookIndex = look;
+				Vector3 fwd = v.Root.forward;
+				PlaceAsDrawn(b, v, 0.15f);
+				b.Begin(this, c, fwd * (float)a.V);
+				LearnStats(b);
+				int n = live.Mi.WayAhead(c, 4.0, b.WayX, b.WayZ, out bool _);
+				b.Ways = n;
+				b.Want = (float)a.A;
+				// Taken at the next step; if the car has left the micro by then, the body is let go as one whose car parked.
+				live.TakeBody(c, b.Reading(now - Meso.Step));
+				v.Go.SetActive(false);
+				if (v.Light != null)
+				{
+					v.Light.enabled = false;
+				}
+				bodies[c] = b;
+				madePhysical++;
+			}
+		}
+
+		/// <summary>Car <paramref name="c"/>, drawn driving its way out of its spot or into it, made a physics car driving it from where it is drawn.</summary>
+		private void TakeOnWay(double now, int c, View v)
+		{
+			Manoeuvre m = live.WayOf(c, now - Meso.Step, out double t, out bool into);
+			if (m == null)
 			{
 				return;
 			}
-			acts.Clear();
-			double now = EventLink.Clock();
-			bool others = EventLink.InRoom && room.PlayersKnown > 1;
-			foreach (KeyValuePair<int, TrafficBody> kv in physical)
+			m.At(t, out double _, out double _, out double _, out double _, out double vx, out double vz);
+			TrafficBody b = bodySpare.Pop();
+			Wears(c, out int look, out int paint);
+			if (b.Skin != null)
+			{
+				b.Skin.ApplySkin(SkinFor(look, paint));
+			}
+			b.LookIndex = look;
+			PlaceAsDrawn(b, v, 0.15f);
+			b.Begin(this, c, new Vector3((float)vx, 0f, (float)vz));
+			b.StartWay(v.LastX, v.LastZ);
+			b.Way = m;
+			b.WayT = t;
+			b.WayIn = into;
+			b.WayLeg = m.ClockLeg(t);
+			v.Go.SetActive(false);
+			if (v.Light != null)
+			{
+				v.Light.enabled = false;
+			}
+			waying[c] = b;
+			madePhysical++;
+		}
+
+		/// <summary>How long a body driving its way may be held up behind the way's clock (seconds) before it counts as knocked off it.</summary>
+		private const double WayStuck = 30.0;
+
+		/// <summary>
+		/// The physics cars driving their way out of a spot or into one, after the step: each given its way's clock (at the time the cars are
+		/// drawn), the clock held back while the body is behind it (<see cref="TrafficLive.WindBack"/>: held up by the player, slower than
+		/// the plan); a way out driven, the micro takes the body on the lane (<see cref="Micro.TakeBody"/>) and it drives on as any physics car;
+		/// a way in driven, the body is let go to the drawn parked car. One pulled up at its stop stands on its brakes until its way in begins.
+		/// Knocked off its way (or turned over, or held up too long), it is a knocked contact car (<see cref="Knocked"/>); wrecked, out of its
+		/// day; the player gone off, its drawn copy takes over where the way's clock has it (the body is near that).
+		/// </summary>
+		private void Ways(double now, double cx, double cz, bool show)
+		{
+			if (waying.Count == 0)
+			{
+				return;
+			}
+			wayDone.Clear();
+			float dt = Time.deltaTime;
+			foreach (KeyValuePair<int, TrafficBody> kv in waying)
+			{
+				int c = kv.Key;
+				TrafficBody b = kv.Value;
+				if (b == null)
+				{
+					wayDone.Add(c);
+					continue;
+				}
+				Origin.World(b.Rb.position, out double x, out double z);
+				if (!b.Alive)
+				{
+					wayDone.Add(c);
+					live.LoseCar(c);
+					b.EndWay();
+					b.Loosen();
+					loose.Add(b);
+					lostToDay++;
+					Mod.Info("Traffic: car " + c + " wrecked on its way " + (b.WayIn ? "into" : "out of") + " its spot, out of its day at " + x.ToString("0") + ", " + z.ToString("0"));
+					continue;
+				}
+				double dx = x - cx, dz = z - cz;
+				if (!show || dx * dx + dz * dz > (double)PhysicsFar * PhysicsFar)
+				{
+					wayDone.Add(c);
+					HandBack(c, b, x, z);
+					Release(b);
+					continue;
+				}
+				Manoeuvre m = live.WayOf(c, now - Meso.Step, out double t, out bool into);
+				if (m == null)
+				{
+					b.Way = null;
+					if (live.PulledUp(c))
+					{
+						// Waiting at its stop for its way in to clear.
+						if (b.transform.up.y <= 0.5f || (x - b.WayFromX) * (x - b.WayFromX) + (z - b.WayFromZ) * (z - b.WayFromZ) > 4.0 * 4.0)
+						{
+							wayDone.Add(c);
+							Knocked(now, c, b, x, z, true);
+						}
+						continue;
+					}
+					wayDone.Add(c);
+					Micro.Agent a = live.Mi.Agents[c];
+					if (!b.WayIn && a != null && !a.Driven && live.M.Cars[c].Mode == Meso.Mode.Driving)
+					{
+						// Out on the lane: an ordinary physics car from here (taken at the next step).
+						live.TakeBody(c, b.Reading(now - Meso.Step));
+						b.EndWay();
+						b.Ways = live.Mi.WayAhead(c, 4.0, b.WayX, b.WayZ, out bool _);
+						b.Want = (float)a.A;
+						bodies[c] = b;
+						continue;
+					}
+					// In its spot (the drawn parked car stands there), or handed to the meso.
+					HandBack(c, b, x, z);
+					Release(b);
+					continue;
+				}
+				if (b.Way != m)
+				{
+					// A new way (the way in begun after waiting pulled up): from its first leg.
+					b.Way = m;
+					b.WayLeg = m.ClockLeg(t);
+					b.WayHeld = 0f;
+				}
+				b.WayIn = into;
+				b.WayT = t;
+				if (b.Age > 0.5f && (b.transform.up.y <= 0.5f || Manoeuvre.OffWay(b.WayOff, b.WayFacing) || b.WayHeld > WayStuck))
+				{
+					wayDone.Add(c);
+					Knocked(now, c, b, x, z, into);
+					continue;
+				}
+				if (b.WayBehind > 1.5)
+				{
+					// Behind the clock: the clock waits for it (and the micro's hold and the body the drivers see with it).
+					live.WindBack(c, dt);
+					b.WayT -= dt;
+					b.WayHeld += dt;
+				}
+				else if (b.WayBehind < 0.5)
+				{
+					b.WayHeld = 0f;
+				}
+			}
+			foreach (int c in wayDone)
+			{
+				waying.Remove(c);
+			}
+		}
+
+		/// <summary>
+		/// A physics car on its way out of its spot or into one (or pulled up to drive in, <paramref name="into"/>) knocked off it: a knocked
+		/// standing contact car from here, as one made from its drawn copy would be. On its way out it is let go to drive off by its body
+		/// (<see cref="TrafficLive.LetGoByBody"/>; <see cref="TakeByBody"/> takes it, astray, finding its way back to its line); on its way in
+		/// its car is held until the player is out of sight, then parks.
+		/// </summary>
+		private void Knocked(double now, int c, TrafficBody b, double x, double z, bool into)
+		{
+			b.EndWay();
+			b.Loose = true;
+			b.Contact = true;
+			b.Touched = true;
+			b.FromStand = true;
+			// Where it was made is nowhere near: lying in the road, it is in the drivers' way at once.
+			b.MadeX = b.MadeZ = 1e9;
+			if (into)
+			{
+				live.Freeze(c, true, now);
+			}
+			else
+			{
+				live.LetGoByBody(c);
+			}
+			standing[c] = b;
+			Mod.Info("Traffic: car " + c + " knocked off its way " + (into ? "into" : "out of") + " its spot at " + x.ToString("0") + ", " + z.ToString("0"));
+		}
+
+		/// <summary>Whether car <paramref name="c"/>'s drawn pose is in (or right against) another car drawn or a body: a body put there would burst out of it.</summary>
+		private bool Crowded(int c, View v)
+		{
+			TrafficParking.Spot me = new TrafficParking.Spot { X = v.LastX, Z = v.LastZ, Hx = v.LastHx, Hz = v.LastHz };
+			foreach (KeyValuePair<int, View> kv in drawn)
+			{
+				View o = kv.Value;
+				if (kv.Key == c || double.IsNaN(o.LastX) || !o.Go.activeSelf || (o.LastX - me.X) * (o.LastX - me.X) + (o.LastZ - me.Z) * (o.LastZ - me.Z) > 40.0 * 40.0)
+				{
+					continue;
+				}
+				if (TrafficParking.Overlap(me, new TrafficParking.Spot { X = o.LastX, Z = o.LastZ, Hx = o.LastHx, Hz = o.LastHz }, 0.5))
+				{
+					return true;
+				}
+			}
+			foreach (TrafficBody b in Neighbours())
+			{
+				Origin.World(b.Rb.position, out double x, out double z);
+				Vector3 f = b.transform.forward;
+				float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
+				if ((x - me.X) * (x - me.X) + (z - me.Z) * (z - me.Z) < 40.0 * 40.0
+					&& TrafficParking.Overlap(me, new TrafficParking.Spot { X = x, Z = z, Hx = f.x / fl, Hz = f.z / fl }, 0.5))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		private IEnumerable<TrafficBody> Neighbours()
+		{
+			foreach (TrafficBody b in bodies.Values)
+			{
+				if (b != null)
+				{
+					yield return b;
+				}
+			}
+			foreach (TrafficBody b in loose)
+			{
+				if (b != null)
+				{
+					yield return b;
+				}
+			}
+			foreach (TrafficBody b in waying.Values)
+			{
+				if (b != null)
+				{
+					yield return b;
+				}
+			}
+		}
+
+		/// <summary>The drawn copy of car <paramref name="c"/> takes over from its body: drawn last where the body is, so pulling into its spot slides from there.</summary>
+		private void HandBack(int c, TrafficBody b, double x, double z)
+		{
+			if (!drawn.TryGetValue(c, out View v))
+			{
+				return;
+			}
+			Vector3 f = b.transform.forward;
+			float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
+			v.LastX = x;
+			v.LastZ = z;
+			v.LastHx = f.x / fl;
+			v.LastHz = f.z / fl;
+			v.LastKind = TrafficLive.Driving;
+			v.PlacedX = double.NaN;
+		}
+
+		/// <summary>A body wrecked (its health gone): out of the day at once.</summary>
+		internal void Wrecked(TrafficBody b)
+		{
+			if (live != null && b.Car >= 0 && bodies.TryGetValue(b.Car, out TrafficBody mine) && mine == b && live.Mi.Agents[b.Car] != null && !live.Losing(b.Car))
+			{
+				live.LoseMicro(b.Car);
+			}
+		}
+
+		/// <summary>Every physics car let go (the traffic switched off, or stopped): its drawn copy takes over, and every loose car goes.</summary>
+		private void ClearPhysics()
+		{
+			foreach (KeyValuePair<int, TrafficBody> kv in bodies)
 			{
 				TrafficBody b = kv.Value;
 				if (b == null)
 				{
-					acts.Add((kv.Key, null, Leave.Back, default, 0UL));
 					continue;
 				}
-				if (b.Loose)
-				{
-					LooseBubble(kv.Key, b, w, cx, cz);
-					continue;
-				}
-				TrafficDay.Leg leg = day.Legs[b.Leg];
 				Origin.World(b.Rb.position, out double x, out double z);
-				double dx = x - cx, dz = z - cz;
-				bool far = dx * dx + dz * dz > (double)PhysicsLeave * PhysicsLeave || MostPhysics == 0;
-				bool end = !leg.Vanishes && b.P > leg.Length - TrafficDrive.EndZone;
-				bool tunnel = TrafficDrive.NearTunnel(leg, b.P + 20.0);
-				if (others && b.Alive && !end && !tunnel && MostPhysics > 0)
+				if (live != null)
 				{
-					// Another player clearly nearer (or within reach when this one is past it) drives it from here on: only they have the
-					// ground under it.
-					ulong to = room.HandTo(x, z, now, PhysicsReach, HandClose);
-					if (to != 0UL)
-					{
-						acts.Add((kv.Key, b, Leave.Hand, default, to));
-						continue;
-					}
+					live.GiveBody(kv.Key, x, z);
 				}
-				if (!far && !end && !tunnel)
-				{
-					b.Hold = false;
-					continue;
-				}
-				Vector3 f = b.transform.forward;
-				bool fit = b.Alive && !b.Hurt && !b.GaveUp && b.transform.up.y > 0.7f && TrafficDrive.OnLane(leg, b.P, x, z, f.x, f.z);
-				if (fit)
-				{
-					double d = TrafficDrive.Lateness(leg, b.P, w);
-					// On the last stretch it waits to be on time rather than be drawn jumping ahead to where the day has it.
-					if (!far && d < -1.0)
-					{
-						continue;
-					}
-					if (d >= TrafficLate.Least)
-					{
-						backLate++;
-					}
-					else
-					{
-						backOnTime++;
-					}
-					Mod.Info("Traffic: car " + kv.Key + " back on its timetable " + (d >= TrafficLate.Least ? d.ToString("0.0") + " s late" : "on time") + (far ? " (out of reach)" : end ? " (its trip's end)" : " (a tunnel ahead)"));
-					acts.Add((kv.Key, b, Leave.Back, LateOp(b.Leg, b.P, w), 0UL));
-					continue;
-				}
-				if (!far)
-				{
-					// Can't go back here: it stops and waits for the player to go.
-					b.Hold = true;
-					continue;
-				}
-				retiredOff++;
-				Mod.Info("Traffic: car " + kv.Key + " retired (" + (!b.Alive ? "wrecked" : b.Hurt ? "damaged" : "off its road") + ")");
-				acts.Add((kv.Key, b, Leave.Retire, new TrafficRoom.Op { Kind = TrafficRoom.OpKind.Retire, Leg = -1, W = w }, 0UL));
+				HandBack(kv.Key, b, x, z);
+				Release(b);
 			}
-			// Off the list first, then the room told (its word comes back to DriverChanged, which must not find them).
-			foreach ((int car, TrafficBody b, Leave what, TrafficRoom.Op op, ulong to) in acts)
+			bodies.Clear();
+			foreach (KeyValuePair<int, TrafficBody> kv in waying)
 			{
-				physical.Remove(car);
+				TrafficBody b = kv.Value;
 				if (b == null)
 				{
-					room.Release(car, default);
 					continue;
 				}
-				switch (what)
+				Origin.World(b.Rb.position, out double x, out double z);
+				HandBack(kv.Key, b, x, z);
+				Release(b);
+			}
+			waying.Clear();
+			foreach (KeyValuePair<int, TrafficBody> kv in standing)
+			{
+				live?.Freeze(kv.Key, false);
+				if (kv.Value != null)
 				{
-					case Leave.Hand:
-						b.ToRemote();
-						remote[car] = b;
-						handedOut++;
-						Mod.Info("Traffic: car " + car + " handed to " + EventLink.Name(to) + " (nearer to it)");
-						room.Hand(car, to);
-						break;
-					case Leave.Retire:
-						if (b.Hurt)
-						{
-							Destroy(b.gameObject);
-						}
-						else
-						{
-							Release(b);
-						}
-						room.Release(car, op);
-						break;
-					default:
-						Release(b);
-						room.Release(car, op);
-						break;
+					Release(kv.Value);
 				}
 			}
+			standing.Clear();
+			foreach (TrafficBody b in loose)
+			{
+				if (b != null)
+				{
+					Destroy(b.gameObject);
+				}
+			}
+			loose.Clear();
+			ClearStandIns();
 		}
 
-		/// <summary>
-		/// The bubble for a loose car: untouched with the player <see cref="LooseLeave"/> away (or loose cars switched off), back to being
-		/// drawn (a parked one as it was; a moving one late by the time it stood); touched, it stays where it was knocked until the player is
-		/// <see cref="LooseGone"/> away, then is retired (owner decision 1's default: its household goes without it for the rest of the race).
-		/// Never handed to another player (it is the one who touched it that has it, and it is gone soon).
-		/// </summary>
-		private void LooseBubble(int car, TrafficBody b, double w, double cx, double cz)
+		/// <summary>The overlay's physics part.</summary>
+		private string PhysicsStatus()
 		{
-			Origin.World(b.Rb.position, out double x, out double z);
-			double dx = x - cx, dz = z - cz, d2 = dx * dx + dz * dz;
-			if (!b.Touched && !b.Hurt && b.Alive)
+			if (MostPhysics == 0 && madePhysical == 0 && MostLoose == 0 && madeLoose == 0)
 			{
-				if (d2 < LooseLeave * LooseLeave && MostLoose > 0)
-				{
-					return;
-				}
-				if (LooseBack(car, b, x, z, w, out TrafficRoom.Op op))
-				{
-					looseBack++;
-					Mod.Info("Traffic: loose car " + car + " back as it was (" + (op.Kind == TrafficRoom.OpKind.Late ? op.D.ToString("0.0") + " s late" : "untouched") + ")");
-					acts.Add((car, b, Leave.Back, op, 0UL));
-					return;
-				}
-				// Stood still off its lane (it braked across a junction, say): it can't be drawn from here, so it is treated as knocked.
-				b.Touched = true;
+				return physicsFailed ? "; physics cars failed" : "";
 			}
-			if (d2 < LooseGone * LooseGone)
+			int astray = 0;
+			foreach (TrafficBody b in bodies.Values)
+			{
+				astray += b != null && b.Astray ? 1 : 0;
+			}
+			return "; physics " + PhysicsCount + "/" + MostPhysics + " (made " + madePhysical + ", " + astray + " finding their way back, " + loose.Count + " loose, " + lostToDay + " gone from their day)"
+				+ "; contact " + ContactCount + "/" + MostLoose + " (made " + madeLoose + ", back " + looseBack + ", knocked " + looseKnocked + ")" + RoomStatus();
+		}
+
+		// ---- the contact physics (the old traffic's, on traffic-test-branch) ---------------------------------------------------
+
+		/// <summary>
+		/// The standing contact cars. Wrecked: out of their day, left lying where they are as loose cars. Knocked (the owner, 2026-11-28: a
+		/// parked car that is hit still carries on its day, and does its trips while the player watches): it lies where it ended up, its car
+		/// held, until its departure comes (or, on its way out of its spot, at once), then with the player within <see cref="PhysicsNear"/>
+		/// it drives off as a physics car from where it lies (<see cref="TakeByBody"/>), astray from its line and finding its way back to it;
+		/// on its side then, out of its day. Further off it waits until the player is out of sight of it (<see cref="LooseGone"/>), then is
+		/// back in its space as it was and its day goes on from there, late. Untouched, with the player <see cref="LooseLeave"/> away (or the
+		/// traffic hidden, or contact cars switched off): back to being drawn, its car going on from just where it stood
+		/// (<see cref="TrafficLive.Freeze"/>). A car knocked while driving into its spot stays as before: held until out of sight, then parked.
+		/// </summary>
+		private void StandingBubble(double now, double cx, double cz, bool show)
+		{
+			if (standing.Count == 0)
 			{
 				return;
 			}
-			looseRetired++;
-			Mod.Info("Traffic: loose car " + car + " retired (" + (!b.Alive ? "wrecked" : b.Hurt ? "damaged" : "knocked") + ")");
-			acts.Add((car, b, Leave.Retire, new TrafficRoom.Op { Kind = TrafficRoom.OpKind.Retire, Leg = -1, W = w }, 0UL));
-		}
-
-		/// <summary>
-		/// The entry an untouched loose car goes back to being drawn with. Parked: none, it is still in its space, unless the day had it set
-		/// off meanwhile (then it sets off now, late by that). Moving: late by the time it stood; along its lane by where it stopped, or,
-		/// pulling in or out (off its lane), from where on its leg it was made. False if it stopped where it can't be drawn.
-		/// </summary>
-		private bool LooseBack(int car, TrafficBody b, double x, double z, double w, out TrafficRoom.Op op)
-		{
-			op = default;
-			if (b.LooseLeg < 0)
+			standingDone.Clear();
+			foreach (KeyValuePair<int, TrafficBody> kv in standing)
 			{
-				TrafficDay.Place now = late.At(car, w, out bool _);
-				if (now.State == TrafficDay.State.Driving && now.Leg >= 0)
+				int c = kv.Key;
+				TrafficBody b = kv.Value;
+				if (b == null || !b.Alive)
 				{
-					TrafficDay.Leg l = day.Legs[now.Leg];
-					op = new TrafficRoom.Op { Kind = TrafficRoom.OpKind.Late, Leg = now.Leg, W = w, D = TrafficDrive.LegClock(l, w) - l.Start };
-				}
-				return true;
-			}
-			TrafficDay.Leg leg = day.Legs[b.LooseLeg];
-			if (b.LoosePulling)
-			{
-				op = new TrafficRoom.Op { Kind = TrafficRoom.OpKind.Late, Leg = b.LooseLeg, W = w, D = TrafficDrive.LegClock(leg, w) - b.LooseT };
-				return true;
-			}
-			double p = TrafficDrive.Project(leg, b.P, x, z, out double side, 15.0, 40.0);
-			Vector3 f = b.transform.forward;
-			if (side > 8.0 || b.transform.up.y < 0.7f || !TrafficDrive.OnLane(leg, p, x, z, f.x, f.z))
-			{
-				return false;
-			}
-			op = LateOp(b.LooseLeg, p, w);
-			return true;
-		}
-
-		/// <summary>
-		/// Contact physics, each frame after the drawing: a drawn car (parked, or moving and not a physics car just then) that the player's
-		/// car, swept along its velocity for a moment, would meet becomes a loose car (claimed through the room like any physics car; alone
-		/// or on the host at once). On a room's client the sweep looks further ahead, for the grant's round trip.
-		/// </summary>
-		private void Contact(double w)
-		{
-			if (looseWanted.Count > 0)
-			{
-				looseDrop.Clear();
-				foreach (int c in looseWanted)
-				{
-					if (!room.Claiming(c) && !physical.ContainsKey(c))
+					standingDone.Add(c);
+					looseKnocked++;
+					live.LoseCar(c);
+					if (b != null)
 					{
-						looseDrop.Add(c);
+						Origin.World(b.Rb.position, out double kx, out double kz);
+						Mod.Info("Traffic: contact car " + c + " wrecked, out of its day at " + kx.ToString("0") + ", " + kz.ToString("0"));
+						b.Contact = false;
+						loose.Add(b);
+						lostToDay++;
+					}
+					continue;
+				}
+				Origin.World(b.Rb.position, out double x, out double z);
+				double dx = x - cx, dz = z - cz, d2 = dx * dx + dz * dz;
+				if (b.Touched)
+				{
+					if (!b.Counted)
+					{
+						b.Counted = true;
+						looseKnocked++;
+						Mod.Info("Traffic: contact car " + c + " knocked at " + x.ToString("0") + ", " + z.ToString("0") + ": it drives off from there when its day says");
+					}
+					if (show && d2 < (double)LooseGone * LooseGone)
+					{
+						if (live.ByBody(c))
+						{
+							TakeByBody(now, c, b, x, z);
+						}
+						else if (d2 < (double)PhysicsNear * PhysicsNear && live.DueOut(c) && b.Rb.linearVelocity.sqrMagnitude < 1f)
+						{
+							if (b.transform.up.y <= 0.5f)
+							{
+								// On its side: it can't drive off, so its day goes on without it.
+								standingDone.Add(c);
+								live.LoseCar(c);
+								b.Contact = false;
+								loose.Add(b);
+								lostToDay++;
+								Mod.Info("Traffic: contact car " + c + " on its side when it was to set off, out of its day");
+								continue;
+							}
+							live.LetGoByBody(c);
+							Mod.Info("Traffic: contact car " + c + " sets off from where it was knocked to");
+							TakeByBody(now, c, b, x, z);
+						}
+						continue;
 					}
 				}
-				foreach (int c in looseDrop)
+				else if (show && MostLoose > 0 && d2 < LooseLeave * LooseLeave)
 				{
-					looseWanted.Remove(c);
+					continue;
 				}
+				standingDone.Add(c);
+				looseBack++;
+				live.TookBody(c);
+				live.Freeze(c, false);
+				Release(b);
+				Mod.Info("Traffic: contact car " + c + (b.Touched ? " back in its place out of sight, its day going on" : " back as it was (untouched)"));
 			}
+			foreach (int c in standingDone)
+			{
+				standing.Remove(c);
+			}
+		}
+
+		/// <summary>
+		/// Knocked standing car <paramref name="c"/>, let go to drive off by its body (<see cref="TrafficLive.LetGoByBody"/>): once the micro has
+		/// it on the lane, its body is taken as a physics car's (<see cref="Micro.TakeBody"/>, astray from its line at once), so it finds its way
+		/// back to the lane from where it lies and drives on. Still in its space waiting for a gap, it waits. Gone off in the meso instead (it
+		/// shouldn't, near the player), its car leaves the day and the body lies where it is: never two of one car.
+		/// </summary>
+		private void TakeByBody(double now, int c, TrafficBody b, double x, double z)
+		{
+			Micro.Agent a = live.Mi.Agents[c];
+			Meso.Vehicle v = live.M.Cars[c];
+			if (a != null && !a.Driven && v.Mode == Meso.Mode.Driving)
+			{
+				live.TakeBody(c, b.Reading(now - Meso.Step), true);
+				live.TookBody(c);
+				b.Drive();
+				b.Ways = live.Mi.WayAhead(c, 4.0, b.WayX, b.WayZ, out bool _);
+				b.Want = (float)a.A;
+				standingDone.Add(c);
+				bodies[c] = b;
+				madePhysical++;
+				Mod.Info("Traffic: knocked car " + c + " driving off as a physics car from " + x.ToString("0") + ", " + z.ToString("0"));
+				return;
+			}
+			if (v.Mode == Meso.Mode.Gone || (a == null && !live.WaitingInSpot(c)))
+			{
+				live.LoseCar(c);
+				b.Contact = false;
+				loose.Add(b);
+				lostToDay++;
+				standingDone.Add(c);
+				Mod.Info("Traffic: knocked car " + c + " set off out of reach of its body, out of its day");
+			}
+		}
+
+		/// <summary>
+		/// The contact physics, each frame after the drawing: a drawn car (parked, driving out of its spot or into it, or driving and not a
+		/// physics car just then) that the player's car, swept along its velocity for a moment, would meet becomes a real car on its brakes
+		/// just before the touch. Untouched, it goes back to being drawn once the player has gone; knocked, it leaves its day.
+		/// </summary>
+		private void Contact(double now)
+		{
 			int most = MostLoose;
-			if (most == 0 || tm.enemyCarPrefab == null || madeFrame == Time.frameCount)
+			if (most == 0 || bodySpare.Count == 0 || tm.enemyCarPrefab == null)
 			{
 				return;
 			}
 			CarControllerNew player = tm.playerCarController;
-			Rigidbody prb = player != null ? player.GetComponent<Rigidbody>() : null;
+			Rigidbody prb = player != null ? player.rb : null;
 			if (prb == null)
 			{
 				return;
 			}
-			int count = LooseCount + looseWanted.Count;
+			int count = ContactCount;
 			if (count >= most)
 			{
 				return;
@@ -326,35 +859,17 @@ namespace HalfGripOpenWorld
 				return;
 			}
 			Origin.World(pp, out double px, out double pz);
-			double ahead = EventLink.InRoom && !room.IsHost ? 0.5 : 0.3;
+			const double ahead = 0.3;
 			double speed = Math.Sqrt(pv.x * pv.x + pv.z * pv.z);
 			double near = 30.0 + speed * ahead;
-			double now = EventLink.Clock();
-			// A grant on the host comes back before Claim returns (BecomeLoose): the chosen list is put right after the walk.
-			choosing = true;
-			try
-			{
-				TouchWalk(px, pz, pp, pv, pf.x / pfl, pf.z / pfl, ahead, near, now, count, most);
-			}
-			finally
-			{
-				choosing = false;
-			}
-			for (int k = chosen.Count - 1; k >= 0; k--)
-			{
-				if (physical.ContainsKey(chosen[k]))
-				{
-					chosenMoving.Remove(chosen[k]);
-					chosen.RemoveAt(k);
-				}
-			}
-		}
-
-		private void TouchWalk(double px, double pz, Vector3 pp, Vector3 pv, double fx, double fz, double ahead, double near, double now, int count, int most)
-		{
+			double fx = pf.x / pfl, fz = pf.z / pfl;
 			foreach (int c in chosen)
 			{
-				if (!live.TryGetValue(c, out View v) || !v.Go.activeSelf || IsPhysical(c) || looseWanted.Contains(c))
+				if (count >= most || bodySpare.Count == 0)
+				{
+					return;
+				}
+				if (!drawn.TryGetValue(c, out View v) || !v.Go.activeSelf || IsPhysical(c) || double.IsNaN(v.LastX))
 				{
 					continue;
 				}
@@ -363,8 +878,7 @@ namespace HalfGripOpenWorld
 				{
 					continue;
 				}
-				Origin.World(at, out double vx, out double vz);
-				double dx = vx - px, dz = vz - pz;
+				double dx = v.LastX - px, dz = v.LastZ - pz;
 				if (dx * dx + dz * dz > near * near)
 				{
 					continue;
@@ -376,552 +890,109 @@ namespace HalfGripOpenWorld
 				{
 					continue;
 				}
-				Vector3 mid = v.Root.TransformPoint(v.Look.Box.center);
-				Origin.World(mid, out double mx, out double mz);
+				Origin.World(v.Root.TransformPoint(v.Look.Box.center), out double mx, out double mz);
 				Vector3 e = Vector3.Scale(v.Look.Box.extents, v.Root.lossyScale);
-				if (!TrafficDrive.Sweeps(px, pz, fx, fz, PlayerHalfLength, PlayerHalfWidth, pv.x, pv.z, ahead, 2.0, mx, mz, h.x / hl, h.z / hl, e.z, e.x, TouchMargin))
+				if (!Sweeps(px, pz, fx, fz, PlayerHalfLength, PlayerHalfWidth, pv.x, pv.z, ahead, 2.0, mx, mz, h.x / hl, h.z / hl, e.z, e.x, TouchMargin))
 				{
 					continue;
 				}
-				if (room.DriverOf(c) != 0UL || room.Claiming(c) || room.Handing(c))
+				if (MakeContact(c, v, now))
 				{
-					continue;
-				}
-				looseWanted.Add(c);
-				if (!room.Claim(c, now))
-				{
-					looseWanted.Remove(c);
-					continue;
-				}
-				if (physicsFailed || ++count >= most || madeFrame == Time.frameCount)
-				{
-					return;
+					count++;
 				}
 			}
 		}
 
 		/// <summary>
-		/// Car <paramref name="c"/>, granted to this machine as a loose car, becomes one exactly where and as it is drawn: parked at rest on its
-		/// brakes, or moving at its drawn speed and braking to a stop. False if it can't be (not drawn here now, hidden, away).
+		/// Car <paramref name="c"/> made a contact car exactly where and as it is drawn: standing (parked, on its way out or in, or held in the
+		/// lane) on its brakes, its car held still; or, a micro car driving, a body on its brakes at its drawn speed that the micro reads as it
+		/// reads a physics car. False if it can't be (a car the meso drives, the way into the wrap's tunnel).
 		/// </summary>
-		private bool BecomeLoose(int c, double w)
+		private bool MakeContact(int c, View v, double now)
 		{
-			if (MostLoose == 0 || tm.enemyCarPrefab == null || !live.TryGetValue(c, out View v) || !v.Go.activeSelf)
+			bool stand = live.CanStand(c);
+			Micro.Agent a = live.Mi.Agents[c];
+			if (!stand && (a == null || a.Driven || v.LastKind != TrafficLive.Driving || (a.Conn >= 0 && Lanes.Connectors[a.Conn].Turn == Lanes.Jump)))
 			{
 				return false;
 			}
-			TrafficDay.Place at = late.At(c, w, out bool hidden);
-			bool moving = at.State == TrafficDay.State.Driving && at.Leg >= 0;
-			if (hidden || (moving && at.InTunnel) || (!moving && at.State != TrafficDay.State.Parked))
+			TrafficBody b = bodySpare.Pop();
+			Wears(c, out int look, out int paint);
+			if (b.Skin != null)
 			{
-				return false;
+				b.Skin.ApplySkin(SkinFor(look, paint));
 			}
-			TrafficBody b = TakeBody(c);
-			if (b == null)
-			{
-				return false;
-			}
+			b.LookIndex = look;
 			PlaceAsDrawn(b, v, 0.15f);
-			Vector3 velocity = Vector3.zero;
-			bool pulling = false;
-			double legT = 0.0;
-			if (moving)
+			bool parked = v.LastKind == TrafficLive.Parked;
+			if (stand)
 			{
-				TrafficDay.Leg leg = day.Legs[at.Leg];
-				pulling = (!leg.Appears && at.T < leg.PullOut) || (!leg.Vanishes && leg.End - leg.Start - at.T < leg.PullIn);
-				legT = leg.Start + at.T;
-				Vector3 f = v.Root.forward;
-				f.y = 0f;
-				velocity = f.normalized * (float)Math.Max(0.0, at.Speed);
+				b.BeginStanding(this, c, parked, v.LastX, v.LastZ);
+				live.Freeze(c, true, now);
+				standing[c] = b;
 			}
-			b.BeginLoose(this, c, moving ? at.Leg : -1, moving ? at.P : 0.0, legT, pulling, w, velocity);
-			physical[c] = b;
-			madeLoose++;
-			Mod.Info("Traffic: car " + c + " loose (" + (moving ? "moving at " + (at.Speed / 3.3 * 3.6).ToString("0") + " km/h" : "parked") + "), the player about to touch it");
-			int k = chosen.IndexOf(c);
-			if (k >= 0 && !choosing)
+			else
 			{
-				chosen.RemoveAt(k);
-			}
-			if (!choosing)
-			{
-				chosenMoving.Remove(c);
+				b.Begin(this, c, v.Root.forward * (float)a.V);
+				b.Contact = true;
+				b.Brake = true;
+				live.TakeBody(c, b.Reading(now - Meso.Step));
+				bodies[c] = b;
 			}
 			v.Go.SetActive(false);
-			return true;
-		}
-
-		/// <summary>How high each body model stands over the ground at rest on its springs (its root over the ground under it): a sum and a count, from the physics cars seen standing or crawling.</summary>
-		private readonly Dictionary<int, (double sum, int n)> restHeight = new Dictionary<int, (double, int)>();
-		/// <summary>A model's rest height is used once this many standing cars have given it (until then a small drop).</summary>
-		private const int RestKnown = 3, RestMost = 40;
-
-		/// <summary>
-		/// Learns each model's rest height (every 0.4 s, at the choice): a physics car of this machine's standing or crawling upright on the
-		/// ground, a second or more after it was placed, gives its root's height over the ground under it. A body put down at that height
-		/// (<see cref="RestPlace"/>) doesn't drop onto its springs and bounce, which a parked car turning loose did (the owner, 2026-11-23).
-		/// </summary>
-		private void LearnRest()
-		{
-			foreach (TrafficBody b in physical.Values)
+			if (v.Light != null)
 			{
-				if (b == null || !b.Alive || b.Remote || b.Loose || b.Hurt || b.Age < 1.2f || b.Rb.linearVelocity.sqrMagnitude > 9f || b.Rb.angularVelocity.sqrMagnitude > 0.04f || b.transform.up.y < 0.97f)
-				{
-					continue;
-				}
-				Vector3 p = b.Rb.position;
-				if (!Ground(p, p.y + 3f, out float gy))
-				{
-					continue;
-				}
-				double h = p.y - gy;
-				if (h < -3.0 || h > 6.0)
-				{
-					continue;
-				}
-				restHeight.TryGetValue(b.LookIndex, out (double sum, int n) r);
-				if (r.n >= RestMost)
-				{
-					// A running mean of the last few dozen.
-					r.sum -= r.sum / r.n;
-					r.n--;
-				}
-				r.sum += h;
-				r.n++;
-				restHeight[b.LookIndex] = r;
-				if (r.n == RestKnown)
-				{
-					// The worked-out rest beside what the game's physics did (on tarmac they should agree to a hundredth or so; the verges, the
-					// ground and the tracks sit 0.1 lower).
-					Rest rest = looks[b.LookIndex].Rest;
-					Mod.Info("Traffic: body model " + b.LookIndex + " stands " + (r.sum / r.n).ToString("0.00") + " over the ground on its springs"
-						+ (rest != null && rest.Ok ? " (worked out: " + rest.Height.ToString("0.00") + ")" : " (cars are put down there from now on)"));
-				}
+				v.Light.enabled = false;
 			}
-		}
-
-		/// <summary>
-		/// Puts body <paramref name="b"/> where drawn car <paramref name="v"/> is. With the rest worked out (<see cref="Rest"/>) the drawn car
-		/// already stands exactly as the physics car does at rest, so the body goes to the same pose with its springs and wheels at rest too:
-		/// nothing drops, bounces or moves. Without it, as before: a little up (<paramref name="drop"/>) or at the learned height.
-		/// </summary>
-		private void PlaceAsDrawn(TrafficBody b, View v, float drop)
-		{
-			Rest rest = v.Look.Rest;
-			if (rest != null && rest.Ok)
-			{
-				b.Place(v.Root.position, v.Root.rotation);
-				b.Settle(rest);
-				return;
-			}
-			b.Place(RestPlace(v.Root.position, b.LookIndex, drop), v.Root.rotation);
-		}
-
-		/// <summary>Where to put a body of model <paramref name="look"/> standing in for a drawn car at <paramref name="drawn"/>: over the ground at its rest height once that is known, else <paramref name="drop"/> up.</summary>
-		private Vector3 RestPlace(Vector3 drawn, int look, float drop)
-		{
-			if (restHeight.TryGetValue(look, out (double sum, int n) r) && r.n >= RestKnown && Ground(drawn, drawn.y + 3f, out float gy))
-			{
-				return new Vector3(drawn.x, gy + (float)(r.sum / r.n), drawn.z);
-			}
-			return drawn + Vector3.up * drop;
-		}
-
-		/// <summary>
-		/// The bubble's making, after the choice: the nearest drawn driving cars within reach become physics cars, up to
-		/// <see cref="MostPhysics"/>, each where and as fast as it is drawn. A car the day puts on top of (or right behind) a physics car is
-		/// hidden instead, until it is out of sight. Not while it pulls out or in (the day draws that), in a junction's box, near a tunnel or on
-		/// its last stretch.
-		/// </summary>
-		private void MakePhysical(double w, double cx, double cz)
-		{
-			if (MostPhysics == 0 || tm.enemyCarPrefab == null)
-			{
-				return;
-			}
-			choosing = true;
-			try
-			{
-				ClaimNearest(w, cx, cz);
-			}
-			finally
-			{
-				choosing = false;
-			}
-		}
-
-		private void ClaimNearest(double w, double cx, double cz)
-		{
-			double now = EventLink.Clock();
-			for (int k = 0; k < chosen.Count; k++)
-			{
-				if (physical.Count - LooseCount + room.Claims - looseWanted.Count >= MostPhysics)
-				{
-					return;
-				}
-				int c = chosen[k];
-				if (!chosenMoving.Contains(c) || !live.TryGetValue(c, out View v) || !v.Go.activeSelf || double.IsNaN(v.LastX))
-				{
-					continue;
-				}
-				if (room.DriverOf(c) != 0UL || room.Claiming(c) || room.Handing(c))
-				{
-					continue;
-				}
-				if (!Drivable(c, w, out TrafficDay.Place at))
-				{
-					continue;
-				}
-				double dx = v.LastX - cx, dz = v.LastZ - cz;
-				if (dx * dx + dz * dz > (double)PhysicsReach * PhysicsReach)
-				{
-					continue;
-				}
-				if (OnAPhysicsCar(v.LastX, v.LastZ, at.Hx, at.Hz, 20.0))
-				{
-					late.Hide(c, w);
-					hiddenByPhysics++;
-					chosen.RemoveAt(k);
-					chosenMoving.Remove(c);
-					k--;
-					continue;
-				}
-				// In a room the player nearest the car drives it (only they have the ground under it): the host grants the first claim
-				// (alone, at once: DriverChanged makes it physical before Claim returns).
-				if (!room.Nearest(v.LastX, v.LastZ, now))
-				{
-					continue;
-				}
-				room.Claim(c, now);
-				if (physicsFailed)
-				{
-					return;
-				}
-				if (physical.ContainsKey(c))
-				{
-					chosen.RemoveAt(k);
-					chosenMoving.Remove(c);
-					k--;
-				}
-			}
-		}
-
-		/// <summary>
-		/// Whether drawn car <paramref name="c"/> may become a physics car now: driving, not hidden or in a tunnel, not pulling out or in (the
-		/// day draws that), not on its last stretch, not near a tunnel, not in a junction's box (the day let it in; the drivers didn't, and
-		/// might send another physics car across it).
-		/// </summary>
-		private bool Drivable(int c, double w, out TrafficDay.Place at)
-		{
-			at = late.At(c, w, out bool hidden);
-			if (hidden || at.State != TrafficDay.State.Driving || at.InTunnel || at.Leg < 0)
-			{
-				return false;
-			}
-			TrafficDay.Leg leg = day.Legs[at.Leg];
-			if ((!leg.Appears && at.T < leg.PullOut + 0.5) || (!leg.Vanishes && (leg.End - leg.Start - at.T < leg.PullIn + 3.0 || at.P > leg.Length - TrafficDrive.EndZone - 25.0)) || TrafficDrive.NearTunnel(leg, at.P))
-			{
-				return false;
-			}
-			TrafficDrive.Mover m = new TrafficDrive.Mover { Car = c, Leg = at.Leg, P = at.P };
-			TrafficDrive.Prepare(day, ref m);
-			return !((m.Node >= 0 && m.ToBox < TrafficDrive.CarLength * 0.5) || m.Back >= 0);
-		}
-
-		/// <summary>
-		/// Car <paramref name="c"/>, granted to this machine, becomes a physics car where and as fast as it is drawn. False if it can't be
-		/// (not drawn here now, or not drivable any more: the grant came a moment late), and the caller gives it back.
-		/// </summary>
-		private bool Become(int c, double w)
-		{
-			if (MostPhysics == 0 || tm.enemyCarPrefab == null || !live.TryGetValue(c, out View v) || !v.Go.activeSelf || double.IsNaN(v.LastX))
-			{
-				return false;
-			}
-			if (!Drivable(c, w, out TrafficDay.Place at))
-			{
-				return false;
-			}
-			TrafficBody b = TakeBody(c);
-			if (b == null)
-			{
-				return false;
-			}
-			Vector3 fwd = new Vector3((float)at.Hx, 0f, (float)at.Hz);
-			PlaceAsDrawn(b, v, 0.4f);
-			b.Begin(this, c, at.Leg, at.P, fwd.normalized * (float)Math.Max(0.0, at.Speed));
-			physical[c] = b;
-			madePhysical++;
-			// Not drawn by stage 2 from now on (a grant that came between choices: off the chosen list too).
-			int k = chosen.IndexOf(c);
-			if (k >= 0 && !choosing)
-			{
-				chosen.RemoveAt(k);
-			}
-			if (!choosing)
-			{
-				chosenMoving.Remove(c);
-			}
-			if (live.TryGetValue(c, out View drawn))
-			{
-				drawn.Go.SetActive(false);
-			}
-			return true;
-		}
-
-		/// <summary>True while <see cref="MakePhysical"/> walks the chosen list (it takes a car off itself).</summary>
-		private bool choosing;
-
-		/// <summary>Whether a car drawn at (x, z) facing (hx, hz) would be on top of a physics car, within <paramref name="behind"/> behind one or <paramref name="before"/> in front of one.</summary>
-		private bool OnAPhysicsCar(double x, double z, double hx, double hz, double behind, double before = 0.0)
-		{
-			return OnABody(physical, x, z, hx, hz, behind, before) || OnABody(remote, x, z, hx, hz, behind, before);
-		}
-
-		private static bool OnABody(Dictionary<int, TrafficBody> bodies, double x, double z, double hx, double hz, double behind, double before)
-		{
-			foreach (TrafficBody b in bodies.Values)
-			{
-				if (b == null || !b.gameObject.activeSelf)
-				{
-					continue;
-				}
-				Origin.World(b.Rb.position, out double bx, out double bz);
-				double dx = bx - x, dz = bz - z;
-				double along = dx * hx + dz * hz, side = Math.Abs(dx * hz - dz * hx);
-				Vector3 f = b.transform.forward;
-				float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
-				// In its lane close behind or ahead, or in it whichever way either faces (a car pulling in across the road, one passing the
-				// nose of a physics car stopped in a junction). A loose car still in its space only if in it (cars drive past parked ones).
-				if ((!b.InSpace && side < 4.0 && along > -TrafficLate.Gap - before && along < TrafficLate.Gap + behind) || TrafficDrive.Overlap(x, z, hx, hz, bx, bz, f.x / fl, f.z / fl, 0.5))
-				{
-					return true;
-				}
-			}
-			return false;
-		}
-
-		/// <summary>
-		/// Whether a drawn car is in a physics car, or would run into one within <paramref name="behind"/> (the day doesn't know a physics car
-		/// is held up, and with the most physics cars made, cars coming up behind one stay drawn): it is hidden until out of sight.
-		/// </summary>
-		private bool HideUnderPhysics(int c, double x, double z, double hx, double hz, double behind, double w)
-		{
-			if (!AnyBodies || !OnAPhysicsCar(x, z, hx, hz, behind))
-			{
-				return false;
-			}
-			late.Hide(c, w);
-			hiddenByPhysics++;
+			madeLoose++;
+			Mod.Info("Traffic: car " + c + " a contact car (" + (parked ? "parked" : stand ? "standing" : "moving at " + (a.V / 3.3 * 3.6).ToString("0") + " km/h") + "), the player about to touch it");
 			return true;
 		}
 
 		/// <summary>
-		/// A drawn car about to pull out (or pulling out, or waiting at its trip's start to set off) where a physics car stands, or right in front of one: held back in its space a
-		/// little longer (late by it), rather than drawn pulling out into it.
+		/// Whether the player's box (middle <paramref name="px"/>, <paramref name="pz"/>, facing unit <paramref name="fx"/>, <paramref name="fz"/>,
+		/// half length and width <paramref name="pl"/>, <paramref name="pw"/>) swept along its velocity for <paramref name="ahead"/> seconds and
+		/// <paramref name="extra"/> units more meets the other box (middle <paramref name="ox"/>, <paramref name="oz"/>, facing <paramref name="hx"/>,
+		/// <paramref name="hz"/>, half <paramref name="ol"/> by <paramref name="ow"/>), each grown by <paramref name="margin"/>: the separating axis
+		/// test of the two rectangles, the player's grown to cover its sweep (the old traffic's <c>TrafficDrive.Sweeps</c>).
 		/// </summary>
-		internal bool HoldBackFromPhysics(int c, TrafficDay.Place at, double w)
+		internal static bool Sweeps(double px, double pz, double fx, double fz, double pl, double pw, double vx, double vz, double ahead, double extra,
+			double ox, double oz, double hx, double hz, double ol, double ow, double margin = 0.0)
 		{
-			if (at.Leg < 0 || !AnyBodies || at.State != TrafficDay.State.Driving)
+			double speed = Math.Sqrt(vx * vx + vz * vz);
+			double sx = vx * ahead, sz = vz * ahead;
+			if (speed > 0.1)
+			{
+				sx += vx / speed * extra;
+				sz += vz / speed * extra;
+			}
+			// The sweep's middle, and the player's box grown by half the sweep along its length and its width.
+			double cx = px + sx * 0.5, cz = pz + sz * 0.5;
+			double rx = fz, rz = -fx;
+			double l = pl + Math.Abs(sx * fx + sz * fz) * 0.5 + margin, w = pw + Math.Abs(sx * rx + sz * rz) * 0.5 + margin;
+			double hrx = hz, hrz = -hx;
+			double l2 = ol + margin, w2 = ow + margin;
+			double dx = ox - cx, dz = oz - cz;
+			if (dx * dx + dz * dz > (l + w + l2 + w2) * (l + w + l2 + w2))
 			{
 				return false;
 			}
-			TrafficDay.Leg leg = day.Legs[at.Leg];
-			if (leg.Appears || (at.T >= leg.PullOut + 1.0 && at.P > 1.0) || !OnAPhysicsCar(at.X, at.Z, at.Hx, at.Hz, 25.0, 45.0))
-			{
-				return false;
-			}
-			double d = late.HoldBack(c, at.Leg, w, 1.0);
-			SendHold(c, at.Leg, w, d);
-			heldBack++;
-			return true;
+			// Each box's reach along an axis: its half length times the cosine to it plus its half width times the sine.
+			double ff = Math.Abs(fx * hx + fz * hz), fr = Math.Abs(fx * hrx + fz * hrz);
+			double rf = Math.Abs(rx * hx + rz * hz), rr = Math.Abs(rx * hrx + rz * hrz);
+			return Math.Abs(dx * fx + dz * fz) <= l + l2 * ff + w2 * fr
+				&& Math.Abs(dx * rx + dz * rz) <= w + l2 * rf + w2 * rr
+				&& Math.Abs(dx * hx + dz * hz) <= l2 + l * ff + w * rf
+				&& Math.Abs(dx * hrx + dz * hrz) <= w2 + l * fr + w * rr;
 		}
+
+		// ---- the bodies --------------------------------------------------------------------------------------------------------
 
 		/// <summary>
-		/// The movers the drivers look at, every frame: the drawn driving cars (where the day has them) and the physics cars (where they are
-		/// on their legs), each prepared; and what is in the way with no path: the player's car, wrecks, physics cars knocked off their road.
-		/// </summary>
-		private void BuildMovers()
-		{
-			Movers.Clear();
-			Obstacles.Clear();
-			foreach (TrafficDrive.Mover m in drawnMovers)
-			{
-				TrafficDrive.Mover p = m;
-				TrafficDrive.Prepare(day, ref p);
-				Movers.Add(p);
-			}
-			drawnMovers.Clear();
-			foreach (TrafficBody b in physical.Values)
-			{
-				if (b == null)
-				{
-					continue;
-				}
-				if (b.Loose)
-				{
-					// A loose car in the road (stopped there, or knocked out of its space) is in the way; one still in its space is not.
-					if (!b.InSpace)
-					{
-						Obstacles.Add(ObstacleOf(b.Rb));
-					}
-				}
-				else if (b.Alive && !b.GaveUp)
-				{
-					Movers.Add(b.Me);
-				}
-				else
-				{
-					Obstacles.Add(ObstacleOf(b.Rb));
-				}
-			}
-			foreach (TrafficBody b in remote.Values)
-			{
-				if (b == null || !b.gameObject.activeSelf)
-				{
-					continue;
-				}
-				// Another machine's physics car: a mover where its driver has it (its leg and place sent), a wall once stopped or wrecked.
-				if (b.InSpace)
-				{
-					continue;
-				}
-				if (b.Alive && !b.Stopped && b.Me.Leg >= 0)
-				{
-					Movers.Add(b.Me);
-				}
-				else
-				{
-					Obstacles.Add(b.Obstacle());
-				}
-			}
-			foreach (TrafficBody b in wrecks)
-			{
-				if (b != null)
-				{
-					Obstacles.Add(ObstacleOf(b.Rb));
-				}
-			}
-			CarControllerNew player = tm.playerCarController;
-			if (player != null)
-			{
-				Rigidbody rb = player.GetComponent<Rigidbody>();
-				if (rb != null)
-				{
-					Obstacles.Add(ObstacleOf(rb));
-				}
-			}
-		}
-
-		private static TrafficDrive.Obstacle ObstacleOf(Rigidbody rb)
-		{
-			Origin.World(rb.position, out double x, out double z);
-			Vector3 v = rb.linearVelocity;
-			return new TrafficDrive.Obstacle { X = x, Z = z, Vx = v.x, Vz = v.z };
-		}
-
-		/// <summary>A drawn moving car, for the drivers.</summary>
-		private void DrawnMover(int c, TrafficDay.Place at, double x, double z, double hx, double hz)
-		{
-			if (!AnyBodies)
-			{
-				return;
-			}
-			TrafficDay.Leg leg = day.Legs[at.Leg];
-			bool pulling = (!leg.Appears && at.T < leg.PullOut) || (!leg.Vanishes && leg.End - leg.Start - at.T < leg.PullIn);
-			drawnMovers.Add(new TrafficDrive.Mover { Car = c, Leg = at.Leg, P = at.P, V = at.Speed, X = x, Z = z, Hx = hx, Hz = hz, Pulling = pulling });
-		}
-
-		/// <summary>Headlights for the physics cars at night, the nearest first, out of the same few the drawn cars have.</summary>
-		private void PhysicsLights(bool lights)
-		{
-			bodyList.Clear();
-			bodyList.AddRange(physical.Values);
-			bodyList.AddRange(remote.Values);
-			foreach (TrafficBody b in bodyList)
-			{
-				if (b == null || b.Headlight == null)
-				{
-					continue;
-				}
-				bool on = lights && b.Alive && !b.Loose && lit < MostLit;
-				if (on)
-				{
-					lit++;
-				}
-				if (b.Headlight.enabled != on)
-				{
-					b.Headlight.enabled = on;
-				}
-			}
-		}
-
-		/// <summary>A physics car was wrecked (its health gone): retired from the day, left to burn and explode where it is.</summary>
-		internal void Wrecked(TrafficBody b)
-		{
-			if (b.Car >= 0 && physical.TryGetValue(b.Car, out TrafficBody found) && found == b)
-			{
-				physical.Remove(b.Car);
-				wrecks.Add(b);
-				if (day != null)
-				{
-					room.Release(b.Car, new TrafficRoom.Op { Kind = TrafficRoom.OpKind.Retire, Leg = -1, W = SimNow(), D = TrafficRoom.Wrecked });
-				}
-				retiredWrecked++;
-				Mod.Info("Traffic: car " + b.Car + " wrecked");
-				return;
-			}
-			if (!wrecks.Contains(b))
-			{
-				wrecks.Add(b);
-			}
-		}
-
-		// ---- the bodies ---------------------------------------------------------------------------------------------------------
-
-		/// <summary>A physics car for car <paramref name="c"/>, from the pool or new, in its paint and model (inactive; placed by the caller).</summary>
-		private TrafficBody TakeBody(int c)
-		{
-			Wears(c, out int look, out int paint);
-			TrafficBody b = null;
-			while (bodySpare.Count > 0 && b == null)
-			{
-				b = bodySpare.Pop();
-			}
-			try
-			{
-				if (b == null)
-				{
-					b = MakeBody(look, paint);
-				}
-				else if (b.Skin != null)
-				{
-					b.Skin.ApplySkin(SkinFor(look, paint));
-				}
-				b.LookIndex = look;
-			}
-			catch (Exception e)
-			{
-				Mod.Log.LogWarning("The traffic's physics cars could not be made (drawn cars only from now on): " + e);
-				physicsFailed = true;
-				return null;
-			}
-			return b;
-		}
-
-		/// <summary>
-		/// Bodies kept woken and spare ahead of need (topped up one a frame), and the one awake now (for one frame). A body is only ever put
-		/// to use woken: the game's controller takes its wheels' places in its <c>Start</c>, the frame after the body is first switched on, so
-		/// a body made and placed at once had its wheels moved to the rest pose first and the controller took those, widened again by 1.1
-		/// (the wheels popped out) and lowered (the car bounced) (the owner, 2026-11-23).
-		/// </summary>
-		private const int WarmBodies = 3;
-		private TrafficBody warming;
-
-		/// <summary>
-		/// At the start of the race, one frame at a time, the first few physics cars' bodies made and woken once far under the world (the
-		/// Instantiate and the game's Awakes, other mods' too, paid for now), then put in the pool asleep: the first loose car, made the frame
-		/// before the player touches it, then costs no more than a body taken from the pool.
+		/// At the start and as bodies are used, one frame at a time, a body made and woken far under the world (the Instantiate and the game's
+		/// Awakes and Starts paid for now), then put in the pool asleep. A body is only ever put to use woken: the game's controller takes its
+		/// wheels' places in its <c>Start</c>, the frame after the body is first switched on, so a body made and placed at once had its wheels
+		/// moved first, widened again by 1.1 and lowered (the owner, 2026-11-23, on the old traffic).
 		/// </summary>
 		private void WarmPool()
 		{
@@ -939,9 +1010,8 @@ namespace HalfGripOpenWorld
 				warming = null;
 				return;
 			}
-			int bodies = physical.Count + remote.Count + bodySpare.Count;
-			if (bodySpare.Count >= WarmBodies || bodies >= MostPhysics + MostLoose + WarmBodies || (MostLoose == 0 && MostPhysics == 0) || tm.enemyCarPrefab == null
-				|| madeFrame == Time.frameCount || physicsFailed)
+			if ((MostPhysics == 0 && MostLoose == 0) || bodySpare.Count >= WarmBodies || bodies.Count + standing.Count + waying.Count + remote.Count + bodySpare.Count >= MostPhysics + MostLoose + MostKnocked + WarmBodies + (room != null ? MostStandIns : 0)
+				|| tm.enemyCarPrefab == null || madeFrame == Time.frameCount)
 			{
 				return;
 			}
@@ -962,11 +1032,25 @@ namespace HalfGripOpenWorld
 			warming = b;
 		}
 
+		/// <summary>The first body driven: what its controller has, for the log (the owner's log says what the pedals and steering work against).</summary>
+		private bool statsLogged;
+
+		private void LearnStats(TrafficBody b)
+		{
+			if (statsLogged || b.Cc == null || b.Cc.carStats == null)
+			{
+				return;
+			}
+			statsLogged = true;
+			CarStats s = b.Cc.carStats;
+			Mod.Log.LogInfo("Traffic: physics car bodies: mass " + b.Rb.mass.ToString("0") + ", engine " + s.engineAccel.ToString("0.0") + ", brakes " + s.brakeDeccel.ToString("0.0") + ", wheelbase " + s.wheelbase.ToString("0.00"));
+		}
+
 		/// <summary>
-		/// A new physics car: an instance of the enemy car prefab made under an inactive holder, so nothing on it has woken yet, and
-		/// prepared before it first wakes: the racing AI off (its Start would fit guns and look for a lap; with it off Start never runs), the
-		/// nitro and the pit guard off, any gun off, the headlight ours to switch (the game's controller removed, so the sky's lights don't
-		/// turn on every one), the skin given our paint and a name of its own (so the race's enemies' names are not used up).
+		/// A new physics car: an instance of the enemy car prefab made under an inactive holder, so nothing on it has woken yet, and prepared
+		/// before it first wakes: the racing AI off (its Start would fit guns and look for a lap; with it off Start never runs), any module or
+		/// gun off, the pit guard off, the headlight ours to switch (the game's controller removed, so the sky's lights don't turn on every one),
+		/// the skin given our paint and a name of its own (so the race's enemies' names are not used up).
 		/// </summary>
 		private TrafficBody MakeBody(int look, int paint)
 		{
@@ -1036,11 +1120,11 @@ namespace HalfGripOpenWorld
 			b.FindLamps();
 			go.SetActive(false);
 			go.transform.SetParent(transform, false);
-			Mod.Info("Traffic: a physics car's body made (" + (physical.Count + remote.Count + bodySpare.Count + 1) + " in use or spare)");
+			Mod.Info("Traffic: a physics car's body made (" + (bodies.Count + bodySpare.Count + 1) + " in use or spare)");
 			return b;
 		}
 
-		/// <summary>Our paint as the game's skin: the model, the whole body the paint, the accents a shade of it, the trim dark (as stage 2's copies).</summary>
+		/// <summary>Our paint as the game's skin: the model, the whole body the paint, the accents a shade of it, the trim dark (as the drawn copies).</summary>
 		private CarSkin SkinFor(int look, int paint)
 		{
 			if (skins.TryGetValue((look, paint), out CarSkin s) && s != null)
@@ -1068,102 +1152,86 @@ namespace HalfGripOpenWorld
 			bodySpare.Push(b);
 		}
 
-		/// <summary>Every physics car back on its timetable through the room (the traffic switched off, or stopped), and every stand-in gone.</summary>
-		private void ClearPhysics()
+		/// <summary>
+		/// Each body model's height over the ground standing on its springs, learned from the physics cars driving slowly upright: a body put
+		/// down at that height doesn't drop onto its springs and bounce (the owner saw it on the old traffic). Until known, a little up.
+		/// </summary>
+		private void LearnRest()
 		{
-			if (warming != null)
+			foreach (TrafficBody b in bodies.Values)
 			{
-				// The body woken for the pool this frame: put to sleep in it.
-				WarmPool();
-			}
-			double w = day != null ? SimNow() : 0.0;
-			acts.Clear();
-			foreach (KeyValuePair<int, TrafficBody> kv in physical)
-			{
-				TrafficBody b = kv.Value;
-				bool back = day != null && b != null && b.Alive && !b.Hurt;
-				TrafficRoom.Op op = default;
-				if (back && b.Loose)
+				if (b == null || !b.Alive || b.Age < 1.2f || b.Rb.linearVelocity.sqrMagnitude > 9f || b.Rb.angularVelocity.sqrMagnitude > 0.04f || b.transform.up.y < 0.97f)
 				{
-					// A loose car: as it was if untouched, retired if knocked.
-					Origin.World(b.Rb.position, out double x, out double z);
-					back = !b.Touched && LooseBack(kv.Key, b, x, z, w, out op);
+					continue;
 				}
-				else if (back)
+				Vector3 p = b.Rb.position;
+				if (!Ground(p, p.y + 3f, out float gy))
 				{
-					op = LateOp(b.Leg, b.P, w);
+					continue;
 				}
-				acts.Add((kv.Key, b, back ? Leave.Back : Leave.Retire, back ? op : new TrafficRoom.Op { Kind = TrafficRoom.OpKind.Retire, Leg = -1, W = w }, 0UL));
-			}
-			physical.Clear();
-			foreach ((int car, TrafficBody b, Leave what, TrafficRoom.Op op, ulong _) in acts)
-			{
-				if (b != null)
+				double h = p.y - gy;
+				if (h < -3.0 || h > 6.0)
 				{
-					if (what == Leave.Back)
-					{
-						Release(b);
-					}
-					else
-					{
-						Destroy(b.gameObject);
-					}
+					continue;
 				}
-				if (room != null)
+				restHeight.TryGetValue(b.LookIndex, out (double sum, int n) r);
+				if (r.n >= 40)
 				{
-					room.Release(car, op);
+					r.sum -= r.sum / r.n;
+					r.n--;
 				}
-				else if (late != null)
+				r.sum += h;
+				r.n++;
+				restHeight[b.LookIndex] = r;
+				if (r.n == 3)
 				{
-					late.Apply(car, op);
+					// The worked-out rest beside what the game's physics did (on tarmac they should agree to a hundredth or so; the verges, the
+					// ground and the tracks sit 0.1 lower).
+					Rest rest = looks[b.LookIndex].Rest;
+					Mod.Info("Traffic: body model " + b.LookIndex + " stands " + (r.sum / r.n).ToString("0.00") + " over the ground on its springs"
+						+ (rest != null && rest.Ok ? " (worked out: " + rest.Height.ToString("0.00") + ")" : " (cars are put down there from now on)"));
 				}
 			}
-			ClearStandIns();
 		}
 
-		/// <summary>The overlay's physics part.</summary>
-		private string PhysicsStatus()
+		/// <summary>
+		/// Puts body <paramref name="b"/> where drawn car <paramref name="v"/> is. With the rest worked out (<see cref="Rest"/>) the drawn car
+		/// already stands exactly as the physics car does at rest, so the body goes to the same pose with its springs and wheels at rest too:
+		/// nothing drops, bounces or moves. Without it, as before: a little up (<paramref name="drop"/>) or at the learned height.
+		/// </summary>
+		private void PlaceAsDrawn(TrafficBody b, View v, float drop)
 		{
-			if (MostPhysics == 0 && madePhysical == 0 && MostLoose == 0 && madeLoose == 0)
+			Rest r = v.Look.Rest;
+			if (r != null && r.Ok)
 			{
-				return physicsFailed ? "; physics cars failed" : "";
+				b.Place(v.Root.position, v.Root.rotation);
+				b.Settle(r);
+				return;
 			}
-			int holding = 0, waiting = 0;
-			foreach (TrafficBody b in physical.Values)
-			{
-				if (b != null && (b.Hold || b.GaveUp))
-				{
-					holding++;
-				}
-				if (b != null && b.Drive.Why == 2)
-				{
-					waiting++;
-				}
-			}
-			int loose = LooseCount;
-			return "; physics " + (physical.Count - loose) + "/" + MostPhysics + " (" + waiting + " giving way, " + holding + " stopped), made " + madePhysical + ", back " + backOnTime + " on time and " + backLate + " late, wrecked "
-				+ retiredWrecked + ", retired " + retiredOff + ", hidden " + hiddenByPhysics + ", held back " + heldBack
-				+ "; loose " + loose + "/" + MostLoose + " (made " + madeLoose + ", back " + looseBack + ", retired " + looseRetired + ")" + RoomStatus();
+			b.Place(RestPlace(v.Root.position, b.LookIndex, drop), v.Root.rotation);
 		}
 
+		/// <summary>Where to put a body of model <paramref name="look"/> standing in for a drawn car at <paramref name="drawn"/>: over the ground at its rest height once known, else <paramref name="drop"/> up.</summary>
+		private Vector3 RestPlace(Vector3 at, int look, float drop)
+		{
+			if (restHeight.TryGetValue(look, out (double sum, int n) r) && r.n >= 3 && Ground(at, at.y + 3f, out float gy))
+			{
+				return new Vector3(at.x, gy + (float)(r.sum / r.n), at.z);
+			}
+			return at + Vector3.up * drop;
+		}
 	}
 
 	/// <summary>
-	/// One physics traffic car: the game's enemy car with our driver. Each physics step it finds where it is on its leg, works out the
-	/// speed to aim for (<see cref="TrafficDrive.Target"/>) and steers for a point ahead on its lane, through the game's car controller
-	/// (steering angle, engine and brake: the controller does the rest). Its health is its own (the game's enemy health is private), and a
-	/// wreck is the game's wreck without a kill: no heal, ammo, kill count or combo (owner decision 1's default, see the handoff).
-	///
-	/// In a room the same object is also a stand-in (<see cref="Remote"/>) for a car another machine drives: kinematic, moved each physics
-	/// step to its driver's states played back (<see cref="TrafficRoom.Playback"/>), its smoke and wreck shown from them, hits sent to the
-	/// driver. A car handed between machines turns from one into the other in place, so it never vanishes or jumps.
+	/// One physics traffic car: the game's enemy car driven by its micro agent. Each physics step it steers by pure pursuit for a point along
+	/// its way ahead (further the faster it goes) and works its engine and brake from the driver's acceleration, less what the hill and the
+	/// rolling take; the micro reads back where it got to. Its health is its own (the game's enemy health is private), and a wreck is the
+	/// game's wreck without a kill: no heal, ammo, kill count or combo (wrecks aren't kills: the owner's standing decision).
 	/// </summary>
 	internal sealed class TrafficBody : MonoBehaviour
 	{
 		/// <summary>How long a wreck burns before it explodes and goes (the game's enemy car's).</summary>
 		private const float ExplodeAfter = 5f;
-		/// <summary>Gear changes: the gap in neutral and the least time in a gear.</summary>
-		private const float GearGap = 0.2f, GearHold = 0.6f;
 
 		internal TrafficCars Owner;
 		internal CarControllerNew Cc;
@@ -1172,48 +1240,102 @@ namespace HalfGripOpenWorld
 		internal CarSkinController Skin;
 		internal Light Headlight;
 
-		/// <summary>The day's car it is (-1: asleep), the leg it drives, how far along it is and the leg's speed profile.</summary>
-		internal int Car = -1, Leg;
-		internal double P;
-		private float[] profile;
-
-		/// <summary>The body model it wears (its look), and how long since it was last started (seconds of physics).</summary>
-		internal int LookIndex;
-		internal float Age;
-		internal float Health = 100f;
-		internal bool Alive = true, Hurt, GaveUp;
-		/// <summary>Told by the bubble to stop and wait (it can't go back on its timetable where it is).</summary>
-		internal bool Hold;
-		/// <summary>A stand-in for a car another machine drives (kinematic, played back from its states).</summary>
-		internal bool Remote;
-		/// <summary>A stand-in whose driver has it stopped (held, or given up): a wall to the drivers here, not a mover.</summary>
-		internal bool Stopped;
+		/// <summary>The day's car it is (-1: asleep), its body model, how long since it was put down (seconds of physics), its health.</summary>
+		internal int Car = -1, LookIndex;
+		internal float Age, Health = 100f;
+		internal bool Alive = true;
+		/// <summary>Out of the day (wrecked, on its side, stuck off the road): no driver, on its brakes.</summary>
+		internal bool Loose;
 		/// <summary>
-		/// A loose car (contact physics): no driver, on its brakes, made where a drawn car stood a moment before the player touched it.
-		/// <see cref="Touched"/> once anything with a body has hit it, it has been damaged, or it has moved or turned since it settled.
+		/// Made by the contact physics (<see cref="TrafficCars"/>'s <c>Contact</c>): a drawn car the player was about to touch, on its brakes
+		/// (<see cref="Brake"/> if it is a micro car driving, else <see cref="Loose"/> and its car held still, <see cref="TrafficLive.Freeze"/>).
+		/// <see cref="Touched"/> once anything with a body hit it, it was damaged, or it moved or turned from where it settled: then it
+		/// leaves its day; untouched, it goes back to being drawn once the player is away.
 		/// </summary>
-		internal bool Loose, Touched;
-		/// <summary>A loose car's leg if it was driving when it was made (-1: parked), the leg's clock then, whether it was pulling in or out, and the sim time.</summary>
-		internal int LooseLeg = -1;
-		internal double LooseT, LooseW;
-		internal bool LoosePulling;
-
-		/// <summary>A loose car still standing untouched in its parking space (a stand-in's: parked, its leg sent as -1): not in anybody's way on the road.</summary>
-		internal bool InSpace => Loose && !Touched && Alive && (Remote ? Leg < 0 : LooseLeg < 0);
-		/// <summary>Where a loose car settled (world x, z, scene y, its turn), the moment it first stood still: moved from there, it was touched.</summary>
+		internal bool Contact, Touched, Brake;
+		/// <summary>A knocked standing contact car already counted and logged.</summary>
+		internal bool Counted;
+		/// <summary>A contact car made standing (parked, or driving out of its spot or into it): where it was made (world x, z).</summary>
+		internal bool FromStand;
+		internal double MadeX, MadeZ;
+		/// <summary>Where a contact car settled (world x, z, scene y, its turn), the moment it first stood still, and how long since it was made.</summary>
 		private bool settled;
 		private double restX, restZ;
-		private float restY, looseAge;
+		private float restY, contactAge;
 		private Quaternion restTurn;
+		/// <summary>
+		/// In a room, a stand-in (<see cref="TrafficCars"/>' <c>remote</c>) for a car whose body machine <see cref="RemoteFrom"/> has: kinematic,
+		/// moved each physics step to that machine's states played back (<see cref="Play"/>), its smoke, lamps and wreck shown from them, hits
+		/// sent there (<see cref="TrafficDamagePatch"/>). A car handed between machines turns from one into the other in place, so it never
+		/// vanishes or jumps (the old room's).
+		/// </summary>
+		internal bool Remote;
+		internal ulong RemoteFrom;
 		internal readonly TrafficRoom.Playback Play = new TrafficRoom.Playback();
-		/// <summary>A car just handed on carries on as it was going until its new driver's states come (at most the playback's coast).</summary>
+		/// <summary>A body just handed on carries on as it was going until its new driver's states come (at most the playback's coast).</summary>
 		private Vector3 coastVelocity;
 		private float coastLeft;
-		private bool smoking;
-		private TrailRenderer[] trails;
-		/// <summary>How long the tyre marks stay off and empty after the body was put somewhere new (seconds).</summary>
-		private float trailsOffFor;
-		private const float TrailsOff = 0.3f;
+		/// <summary>Whether its smoke has been started (a body hurt keeps smoking: it is destroyed, not pooled, when let go).</summary>
+		internal bool Smoking => smoking;
+		/// <summary>Knocked off its line and finding its way back (<see cref="Micro.RejoinAim"/>), how far off it is (left +), the manoeuvre.</summary>
+		internal bool Astray;
+		internal double Off;
+		private Micro.Rejoin rejoin;
+
+		/// <summary>Its way ahead (world x, z, a point every 4 units from its middle) and how many points; the driver's acceleration (units a second²).</summary>
+		internal readonly double[] WayX = new double[16], WayZ = new double[16];
+		internal int Ways;
+		internal float Want;
+
+		private float steer;
+		private bool woken, smoking;
+
+		/// <summary>
+		/// Driving its way out of its spot or into it (<see cref="Way"/> on its clock, <see cref="WayT"/> seconds in, set each frame), or with no
+		/// way pulled up at its stop waiting to drive in: steered and pedalled by <see cref="Manoeuvre.Follow"/>, the micro not reading it.
+		/// Where it was when it began (or pulled up), the leg it is on, and how it is doing: how far behind the clock, off the way, its nose
+		/// turned from it (the cosine), how long it has been held up behind the clock.
+		/// </summary>
+		internal bool OnWay, WayIn;
+		internal Manoeuvre Way;
+		internal double WayT, WayFromX, WayFromZ;
+		internal int WayLeg;
+		internal double WayBehind, WayOff, WayFacing = 1.0;
+		internal float WayHeld;
+
+		/// <summary>Begins driving a way out of its spot or into it (or waiting pulled up for one), from world (<paramref name="x"/>, <paramref name="z"/>).</summary>
+		internal void StartWay(double x, double z)
+		{
+			OnWay = true;
+			WayIn = true;
+			Way = null;
+			WayT = 0.0;
+			WayLeg = 0;
+			WayBehind = WayOff = 0.0;
+			WayFacing = 1.0;
+			WayHeld = 0f;
+			WayFromX = x;
+			WayFromZ = z;
+			Loose = Brake = Astray = false;
+			rejoin = default;
+		}
+
+		/// <summary>No longer driving a way.</summary>
+		internal void EndWay()
+		{
+			OnWay = false;
+			Way = null;
+		}
+
+		/// <summary>Its reading for the micro: middle, way faced, velocity, upright; standing for day second <paramref name="at"/>.</summary>
+		internal Micro.Reading Reading(double at)
+		{
+			Origin.World(Rb.position, out double x, out double z);
+			Vector3 f = transform.forward;
+			float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
+			Vector3 vel = Rb.linearVelocity;
+			return new Micro.Reading { X = x, Z = z, Hx = f.x / fl, Hz = f.z / fl, Vx = vel.x, Vz = vel.z, At = at, Upright = Alive && transform.up.y > 0.5f };
+		}
 
 		/// <summary>
 		/// Puts the body at scene <paramref name="pos"/> turned <paramref name="turn"/>, awake, its rigidbody moved there too (a teleport, so
@@ -1221,7 +1343,6 @@ namespace HalfGripOpenWorld
 		/// </summary>
 		internal void Place(Vector3 pos, Quaternion turn)
 		{
-			// The tyre marks off and empty BEFORE the move (they paint from where the wheels were to where they are), kept off a moment after.
 			ClearTrails();
 			transform.SetPositionAndRotation(pos, turn);
 			if (!gameObject.activeSelf)
@@ -1232,7 +1353,6 @@ namespace HalfGripOpenWorld
 			Rb.rotation = turn;
 			if (!Rb.isKinematic)
 			{
-				// Still where it is put (a moving car is given its speed after); a stand-in is kinematic and has none to set.
 				Rb.linearVelocity = Vector3.zero;
 				Rb.angularVelocity = Vector3.zero;
 			}
@@ -1247,57 +1367,18 @@ namespace HalfGripOpenWorld
 			ClearTrails();
 		}
 
-		private bool interpHeld;
-		private RigidbodyInterpolation interpMode;
-		private ParticleSystem[] particles;
-
-		/// <summary>
-		/// The tyre marks (the game's <c>TireTrails</c>: trail renderers on the wheels, which its <c>EnemyCarEffectController</c> keeps emitting
-		/// whenever the wheels are on the ground) forgotten after the body is put somewhere new (taken from the pool, made, a stand-in shown
-		/// at its first state), and kept off and empty for <see cref="TrailsOff"/>. Clearing once was not enough (the owner still saw streaks
-		/// from the scene's origin): for a frame or two after the move the body can still be drawn from the rigidbody's old pose, and the
-		/// marks drew a new line from there across the country to here.
-		/// </summary>
-		internal void ClearTrails()
-		{
-			if (trails == null)
-			{
-				trails = GetComponentsInChildren<TrailRenderer>(true);
-			}
-			foreach (TrailRenderer t in trails)
-			{
-				if (t != null)
-				{
-					t.emitting = false;
-					t.Clear();
-				}
-			}
-			trailsOffFor = TrailsOff;
-			trailsSettle = 0f;
-			// The guard starts again from wherever the body is put.
-			trailShifts = -1;
-			ClearParticles();
-		}
-
 		/// <summary>
 		/// The springs and the wheels as at rest (<see cref="TrafficCars.Rest"/>), after <see cref="Place"/>: each of the game's wheels' last
 		/// length (so the damper sees no movement on the first step: a stale length from the pool kicked the body) and each wheel drawn where
-		/// the game draws it at rest (it eases its wheels there a tenth a frame, so from the pool's pose they slid into place).
+		/// the game draws it at rest (it eases its wheels there a tenth a frame, so from the pool's pose they slid into place). Bodies are only
+		/// used woken (<see cref="TrafficCars.WarmPool"/>), so the controller's wheels are set up.
 		/// </summary>
 		internal void Settle(TrafficCars.Rest rest)
 		{
-			if (Cc == null || rest.Length == null)
+			if (Cc == null || rest.Length == null || Cc.wheels == null || Cc.wheels.Length != rest.Length.Length)
 			{
 				return;
 			}
-			if (Cc.wheels == null || Cc.wheels.Length != rest.Length.Length || Cc.wheels[0] == null)
-			{
-				// Not started yet (made this frame: the warm pool ran short). Its controller's Start must take the wheels where the prefab has
-				// them, so they are left alone until it has (LateUpdate).
-				settleLater = rest;
-				return;
-			}
-			settleLater = null;
 			for (int i = 0; i < rest.Length.Length; i++)
 			{
 				if (Cc.wheels[i] != null)
@@ -1316,24 +1397,621 @@ namespace HalfGripOpenWorld
 			}
 		}
 
-		/// <summary>A rest to settle into once the controller has started (<see cref="Settle"/>).</summary>
-		private TrafficCars.Rest settleLater;
-
-		/// <summary>The body's particles (the tyres' smoke, the exhaust) emptied: anything emitted along a move would hang in a line across the country.</summary>
-		private void ClearParticles()
+		/// <summary>Starts driving car <paramref name="car"/>, moving at <paramref name="velocity"/>.</summary>
+		internal void Begin(TrafficCars owner, int car, Vector3 velocity)
 		{
-			if (particles == null)
+			Owner = owner;
+			Car = car;
+			Loose = false;
+			Contact = Touched = Brake = FromStand = settled = Counted = false;
+			OnWay = false;
+			Way = null;
+			contactAge = 0f;
+			Astray = false;
+			rejoin = default;
+			Age = 0f;
+			Remote = false;
+			RemoteFrom = 0UL;
+			Play.Clear();
+			coastLeft = 0f;
+			Rb.isKinematic = false;
+			if (!woken)
 			{
-				particles = GetComponentsInChildren<ParticleSystem>(true);
+				// Its first waking ran the game's Awakes: the enemy AI set the player's stats on the controller. A plain car's instead.
+				woken = true;
+				Cc.carStats = new CarStats();
 			}
-			foreach (ParticleSystem ps in particles)
+			Health = Mathf.Max(1f, Cc.carStats.health);
+			Alive = true;
+			smoking = false;
+			Ec.alive = true;
+			steer = 0f;
+			Rb.linearVelocity = velocity;
+			Rb.angularVelocity = Vector3.zero;
+			Cc.engineAccel = 0f;
+			Cc.brakeAccel = 0f;
+			Cc.steeringAngleDeg = 0f;
+			Lamps(true);
+			Engine();
+		}
+
+		/// <summary>Its engine's sound on (one of the enemy car's, chosen by the car).</summary>
+		private void Engine()
+		{
+			if (Car >= 0 && Ec.audioSource != null && Ec.engineSounds != null && Ec.engineSounds.Length > 0)
 			{
-				if (ps != null)
+				AudioClip clip = Ec.engineSounds[(Car & 0x7fffffff) % Ec.engineSounds.Length];
+				if (Ec.audioSource.clip != clip || !Ec.audioSource.isPlaying)
 				{
-					ps.Clear(false);
+					Ec.audioSource.clip = clip;
+					Ec.audioSource.Play();
 				}
 			}
 		}
+
+		/// <summary>
+		/// A contact car knocked made an ordinary physics car (the owner: a knocked car rejoins and does its trips): off its brakes, a driver
+		/// again, its engine on and lamps lit; no longer felt for touches.
+		/// </summary>
+		internal void Drive()
+		{
+			EndWay();
+			Loose = false;
+			Contact = Touched = Brake = FromStand = Counted = false;
+			Astray = false;
+			rejoin = default;
+			Lamps(true);
+			Engine();
+		}
+
+		/// <summary>
+		/// Made by the contact physics standing (a parked car, or one driving out of its spot or into it, held still meanwhile): on its brakes,
+		/// no driver, its engine off; its lamps dark if it was parked.
+		/// </summary>
+		internal void BeginStanding(TrafficCars owner, int car, bool parked, double x, double z)
+		{
+			Begin(owner, car, Vector3.zero);
+			Loose = true;
+			Contact = true;
+			FromStand = true;
+			MadeX = x;
+			MadeZ = z;
+			Lamps(!parked);
+			if (Ec.audioSource != null)
+			{
+				Ec.audioSource.Stop();
+			}
+		}
+
+		/// <summary>Out of the day: no driver from now on, its brakes on, its engine off (lamps still lit: it stopped where it was).</summary>
+		internal void Loosen()
+		{
+			Loose = true;
+			if (Ec.audioSource != null)
+			{
+				Ec.audioSource.Stop();
+			}
+			if (Headlight != null)
+			{
+				Headlight.enabled = false;
+			}
+		}
+
+		/// <summary>
+		/// Starts as a stand-in for car <paramref name="car"/>, whose body machine <paramref name="from"/> has: kinematic, its engine on, put
+		/// where its first state says by the caller (<see cref="Place"/>).
+		/// </summary>
+		internal void BeginRemote(TrafficCars owner, int car, ulong from)
+		{
+			Begin(owner, car, Vector3.zero);
+			Remote = true;
+			RemoteFrom = from;
+			Rb.isKinematic = true;
+		}
+
+		/// <summary>
+		/// This machine's body handed on (or its take lost to machine <paramref name="from"/>'s in the same step): a stand-in from here, carrying
+		/// on as it was going until the new driver's states come.
+		/// </summary>
+		internal void ToRemote(ulong from)
+		{
+			EndWay();
+			coastVelocity = Rb.linearVelocity;
+			coastLeft = (float)TrafficRoom.Playback.Coast;
+			Rb.isKinematic = true;
+			Remote = true;
+			RemoteFrom = from;
+			Age = 0f;
+			Loose = Contact = Touched = Brake = FromStand = false;
+			Astray = false;
+			rejoin = default;
+			Play.Clear();
+			Cc.engineAccel = 0f;
+			Cc.brakeAccel = 0f;
+		}
+
+		/// <summary>
+		/// The car handed to this machine: its stand-in drives from here, a physics car, at its newest state's velocity (or still coasting as it
+		/// was handed off), its health and smoke kept.
+		/// </summary>
+		internal void FromRemote()
+		{
+			Vector3 velocity = Vector3.zero;
+			float health = Health;
+			bool smoke = smoking;
+			if (Play.Count > 0)
+			{
+				TrafficRoom.State s = Play.Newest;
+				velocity = new Vector3(s.Vx, s.Vy, s.Vz);
+				health = s.Health;
+				smoke |= s.Hurt;
+			}
+			else if (coastLeft > 0f)
+			{
+				velocity = coastVelocity;
+			}
+			int car = Car;
+			Begin(Owner, car, velocity);
+			Health = Mathf.Max(1f, Mathf.Min(health, Health));
+			smoking = smoke;
+		}
+
+		/// <summary>
+		/// A stand-in's physics step: moved (kinematic, so it pushes and is a wall as another player's car is) to the states played back; its
+		/// lamps, engine, smoke and wreck as the machine with its body has them.
+		/// </summary>
+		private void StandIn(float dt)
+		{
+			Cc.engineAccel = 0f;
+			Cc.brakeAccel = 0f;
+			if (Play.Count == 0)
+			{
+				if (coastLeft > 0f)
+				{
+					coastLeft -= dt;
+					Rb.MovePosition(Rb.position + coastVelocity * dt);
+				}
+				return;
+			}
+			if (Owner == null || !Play.Sample(Owner.FixedClock, out TrafficRoom.State s))
+			{
+				return;
+			}
+			Vector3 to = Origin.Local(s.X, s.Y, s.Z);
+			Quaternion q = new Quaternion(s.Qx, s.Qy, s.Qz, s.Qw);
+			if ((to - Rb.position).sqrMagnitude > 10f * 10f)
+			{
+				// A snap (states missed for a while): a jump, not a drive there, with no tyre marks drawn along it.
+				Place(to, q);
+			}
+			else
+			{
+				Rb.MovePosition(to);
+				Rb.MoveRotation(q);
+			}
+			Health = s.Health;
+			Lamps(!s.Dark);
+			if (s.Loose && Ec.audioSource != null && Ec.audioSource.isPlaying)
+			{
+				// No driver there: its engine off.
+				Ec.audioSource.Stop();
+			}
+			if (s.Hurt && !smoking && Alive && Ec.effectsController != null)
+			{
+				smoking = true;
+				Ec.effectsController.StartSmokeEmission();
+			}
+			if (!s.Alive && Alive)
+			{
+				Wreck(false);
+			}
+		}
+
+		/// <summary>Stops driving (back to the pool).</summary>
+		internal void End()
+		{
+			EndWay();
+			if (Remote)
+			{
+				Remote = false;
+				RemoteFrom = 0UL;
+				Play.Clear();
+				coastLeft = 0f;
+				Rb.isKinematic = false;
+			}
+			Car = -1;
+			Loose = false;
+			Contact = Touched = Brake = FromStand = false;
+			Astray = false;
+			ClearTrails();
+			Rb.linearVelocity = Vector3.zero;
+			Rb.angularVelocity = Vector3.zero;
+			if (Ec.audioSource != null)
+			{
+				Ec.audioSource.Stop();
+			}
+			if (Headlight != null)
+			{
+				Headlight.enabled = false;
+			}
+		}
+
+		private void FixedUpdate()
+		{
+			if (Car < 0 && !Loose)
+			{
+				return;
+			}
+			float dt = Time.fixedDeltaTime;
+			Age += dt;
+			if (Remote)
+			{
+				StandIn(dt);
+				return;
+			}
+			if (Contact && !Touched)
+			{
+				Feel(dt);
+			}
+			if (Loose || !Alive || Brake)
+			{
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = Alive ? Cc.carStats.brakeDeccel : 0f;
+				Cc.steeringAngleDeg = 0f;
+				return;
+			}
+			if (OnWay)
+			{
+				WayDrive(dt);
+				return;
+			}
+			if (Astray)
+			{
+				Rejoin(dt);
+				return;
+			}
+			rejoin = default;
+			Steer(dt);
+			Pedals(dt);
+		}
+
+		/// <summary>
+		/// A contact car's touch test (the old traffic's): once it first stands still (one moving braked to a stop, one standing settled on its
+		/// springs) where it stands is kept, and moved half a unit or turned three degrees from there it has been touched.
+		/// </summary>
+		private void Feel(float dt)
+		{
+			contactAge += dt;
+			Vector3 pos = Rb.position;
+			Origin.World(pos, out double x, out double z);
+			if (!settled)
+			{
+				if (contactAge >= 0.75f && Rb.linearVelocity.sqrMagnitude < 0.09f && Rb.angularVelocity.sqrMagnitude < 0.01f)
+				{
+					settled = true;
+					restX = x;
+					restZ = z;
+					restY = pos.y;
+					restTurn = Rb.rotation;
+				}
+				return;
+			}
+			double dx = x - restX, dz = z - restZ, dy = pos.y - restY;
+			if (dx * dx + dz * dz + dy * dy > 0.25 || Quaternion.Angle(restTurn, Rb.rotation) > 3f)
+			{
+				Touched = true;
+			}
+		}
+
+		/// <summary>A contact car hit by anything with a body (the player's car, another car, a drawn car's box) has been touched.</summary>
+		private void OnCollisionEnter(Collision c)
+		{
+			if (Contact && c.rigidbody != null)
+			{
+				Touched = true;
+			}
+		}
+
+		/// <summary>
+		/// Knocked off its line: back to it at a crawl, heading for a point along its way ahead (<see cref="Micro.RejoinAim"/>), or backing up
+		/// with the wheels the other way to come round to it. The driver's acceleration still holds it back (a queue, a red light), never on.
+		/// </summary>
+		private void Rejoin(float dt)
+		{
+			Origin.World(Rb.position, out double x, out double z);
+			Vector3 f = transform.forward;
+			float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
+			double hx = f.x / fl, hz = f.z / fl;
+			float v = Cc.forwardSpeed;
+			bool back = Micro.RejoinAim(ref rejoin, x, z, hx, hz, v, Off, Ways, WayX, WayZ, dt, Want > 0.05f, out double tx, out double tz);
+			double dx = tx - x, dz = tz - z;
+			double cross = hz * dx - hx * dz, dot = hx * dx + hz * dz;
+			double alpha = Math.Atan2(cross, dot);
+			float want;
+			if (back)
+			{
+				want = alpha >= 0.0 ? -35f : 35f;
+			}
+			else if (dot < Micro.RejoinLock * Math.Sqrt(dx * dx + dz * dz))
+			{
+				want = alpha >= 0.0 ? 40f : -40f;
+			}
+			else
+			{
+				double tl = Math.Max(6.0, Math.Sqrt(dx * dx + dz * dz));
+				double wheelbase = Math.Max(2.0, Cc.carStats != null ? Cc.carStats.wheelbase : 5.25);
+				want = Mathf.Clamp((float)(Math.Atan2(2.0 * wheelbase * Math.Sin(alpha), tl) * 180.0 / Math.PI), -40f, 40f);
+			}
+			steer = Mathf.Lerp(steer, want, Mathf.Clamp01(dt * 6f));
+			Cc.steeringAngleDeg = steer;
+			CarStats stats = Cc.carStats;
+			float hill = -Vector3.Dot(Physics.gravity, transform.forward);
+			if (back)
+			{
+				if (v > 0.5f)
+				{
+					Cc.engineAccel = 0f;
+					Cc.brakeAccel = stats.brakeDeccel;
+					return;
+				}
+				// Engine backwards: towards RejoinBack, the hill and rolling taken in.
+				float need = 1.5f * (-(float)Micro.RejoinBack - v) + hill - (v < -0.3f ? 1f : 0f);
+				if (need < 0f)
+				{
+					Cc.engineAccel = Mathf.Max(need, -(float)Driver.Accel * 2f);
+					Cc.brakeAccel = 0f;
+				}
+				else
+				{
+					Cc.engineAccel = 0f;
+					Cc.brakeAccel = Mathf.Min(stats.brakeDeccel, need);
+				}
+				return;
+			}
+			float a = Mathf.Min(Want, 1.5f * ((float)Micro.RejoinSpeed - v));
+			if (a <= 0.05f && Mathf.Abs(v) < 0.6f)
+			{
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = stats.brakeDeccel;
+				return;
+			}
+			float fwd = a + hill + (v > 0.3f ? 1f : 0f);
+			if (fwd > 0f)
+			{
+				Cc.engineAccel = Mathf.Min(fwd, (float)Driver.Accel * 2f);
+				Cc.brakeAccel = 0f;
+			}
+			else
+			{
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = Mathf.Min(stats.brakeDeccel, -fwd);
+			}
+		}
+
+		/// <summary>
+		/// Its way out of its spot or into it driven a physics step (<see cref="Manoeuvre.Follow"/>): pure pursuit along the leg for its rear
+		/// axle, forwards or in reverse, the front wheels' angle for the turn it asks; engine and brake for the speed it asks (backwards in
+		/// reverse), the hill and the rolling taken in; stopped where it changes gear. No way (pulled up, waiting): on its brakes.
+		/// </summary>
+		private void WayDrive(float dt)
+		{
+			CarStats stats = Cc.carStats;
+			if (Way == null)
+			{
+				steer = Mathf.Lerp(steer, 0f, Mathf.Clamp01(dt * 8f));
+				Cc.steeringAngleDeg = steer;
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = stats.brakeDeccel;
+				return;
+			}
+			Origin.World(Rb.position, out double x, out double z);
+			Vector3 f = transform.forward;
+			float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
+			float v = Cc.forwardSpeed;
+			Way.Follow(ref WayLeg, WayT, x, z, f.x / fl, f.z / fl, v, out double curv, out double speed, out WayBehind, out WayOff, out WayFacing);
+			WayT += dt;
+			double wheelbase = Math.Max(2.0, stats != null ? stats.wheelbase : 5.25);
+			// The game steers right with a positive angle; Follow's turn is anticlockwise from above.
+			float want = Mathf.Clamp((float)(-Math.Atan(wheelbase * curv) * 180.0 / Math.PI), -40f, 40f);
+			steer = Mathf.Lerp(steer, want, Mathf.Clamp01(dt * 8f));
+			Cc.steeringAngleDeg = steer;
+			float hill = -Vector3.Dot(Physics.gravity, transform.forward);
+			float target = (float)speed;
+			if (Mathf.Abs(target) < 0.05f && Mathf.Abs(v) < 0.6f)
+			{
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = stats.brakeDeccel;
+				return;
+			}
+			if (target >= 0f)
+			{
+				if (v < -0.3f)
+				{
+					// Still rolling back: stop first.
+					Cc.engineAccel = 0f;
+					Cc.brakeAccel = stats.brakeDeccel;
+					return;
+				}
+				float fwd = 1.5f * (target - v) + hill + (v > 0.3f ? 1f : 0f);
+				if (fwd > 0f)
+				{
+					Cc.engineAccel = Mathf.Min(fwd, (float)Driver.Accel * 2f);
+					Cc.brakeAccel = 0f;
+				}
+				else
+				{
+					Cc.engineAccel = 0f;
+					Cc.brakeAccel = Mathf.Min(stats.brakeDeccel, -fwd);
+				}
+				return;
+			}
+			if (v > 0.3f)
+			{
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = stats.brakeDeccel;
+				return;
+			}
+			// In reverse: the engine backwards, as Rejoin backs up.
+			float need = 1.5f * (target - v) + hill - (v < -0.3f ? 1f : 0f);
+			if (need < 0f)
+			{
+				Cc.engineAccel = Mathf.Max(need, -(float)Driver.Accel * 2f);
+				Cc.brakeAccel = 0f;
+			}
+			else
+			{
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = Mathf.Min(stats.brakeDeccel, need);
+			}
+		}
+
+		/// <summary>
+		/// Pure pursuit: the point along its way ahead a look-ahead off (10 units standing, more the faster), the arc through it from the rear
+		/// axle, the front wheels' angle for that arc (the bicycle model on the car's wheelbase), smoothed.
+		/// </summary>
+		private void Steer(float dt)
+		{
+			if (Ways == 0)
+			{
+				steer = Mathf.Lerp(steer, 0f, Mathf.Clamp01(dt * 8f));
+				Cc.steeringAngleDeg = steer;
+				return;
+			}
+			Origin.World(Rb.position, out double x, out double z);
+			Vector3 f = transform.forward;
+			float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
+			double hx = f.x / fl, hz = f.z / fl;
+			float v = Mathf.Max(0f, Cc.forwardSpeed);
+			double look = Math.Max(10.0, Math.Min(45.0, 8.0 + 0.6 * v));
+			int k = 0;
+			while (k + 1 < Ways && (WayX[k] - x) * (WayX[k] - x) + (WayZ[k] - z) * (WayZ[k] - z) < look * look)
+			{
+				k++;
+			}
+			double tx = WayX[k] - x, tz = WayZ[k] - z, tl = Math.Sqrt(tx * tx + tz * tz);
+			if (tl < 1.0)
+			{
+				return;
+			}
+			// Signed: the game steers right with a positive angle (Unity's left-handed y up), as SignedAngle about up measures it.
+			double cross = hz * tx - hx * tz, dot = hx * tx + hz * tz;
+			double alpha = Math.Atan2(cross / tl, dot / tl);
+			double wheelbase = Math.Max(2.0, Cc.carStats != null ? Cc.carStats.wheelbase : 5.25);
+			float want = (float)(Math.Atan2(2.0 * wheelbase * Math.Sin(alpha), Math.Max(tl, 6.0)) * 180.0 / Math.PI);
+			want = Mathf.Clamp(want, -40f, 40f);
+			steer = Mathf.Lerp(steer, want, Mathf.Clamp01(dt * 10f));
+			Cc.steeringAngleDeg = steer;
+		}
+
+		/// <summary>
+		/// Engine and brake for the driver's acceleration: what the car needs beyond the hill (gravity along it) and the rolling (the game's
+		/// controller always takes about a unit a second² off a rolling car); standing and asked for none, held on the brake.
+		/// </summary>
+		private void Pedals(float dt)
+		{
+			CarStats stats = Cc.carStats;
+			float v = Cc.forwardSpeed;
+			float a = Want;
+			if (a <= 0.05f && v < 0.6f)
+			{
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = stats.brakeDeccel;
+				return;
+			}
+			float hill = -Vector3.Dot(Physics.gravity, transform.forward);
+			float need = a + hill + (v > 0.3f ? 1f : 0f);
+			if (need > 0f)
+			{
+				Cc.engineAccel = Mathf.Min(need, (float)Driver.Accel * 3f);
+				Cc.brakeAccel = 0f;
+			}
+			else
+			{
+				Cc.engineAccel = 0f;
+				Cc.brakeAccel = Mathf.Min(stats.brakeDeccel, -need);
+			}
+		}
+
+		/// <summary>A hit (the player's guns, rockets, rams, crashes): smoke while it has health, the game's wreck when it has none.</summary>
+		internal void Damage(float amount)
+		{
+			if (!Alive || amount <= 0f)
+			{
+				return;
+			}
+			if (Remote)
+			{
+				// Another machine has its body: the hit goes there, and the smoke or the wreck comes back in its states.
+				Owner?.RemoteHit(Car, RemoteFrom, amount);
+				return;
+			}
+			Touched |= Contact;
+			Health -= amount;
+			if (Health > 0f)
+			{
+				if (!smoking && Ec.effectsController != null)
+				{
+					smoking = true;
+					Ec.effectsController.StartSmokeEmission();
+				}
+				return;
+			}
+			Wreck(true);
+		}
+
+		/// <summary>
+		/// The game's wreck look (flames, the destroy sound), exploding and gone after <see cref="ExplodeAfter"/>; out of the day if this machine
+		/// has its body (<paramref name="own"/>; a stand-in shows the wreck its states say).
+		/// </summary>
+		private void Wreck(bool own)
+		{
+			Alive = false;
+			Ec.alive = false;
+			Cc.engineAccel = 0f;
+			Cc.brakeAccel = 0f;
+			if (Ec.damageVisuals != null)
+			{
+				Ec.damageVisuals.SetWrecked();
+			}
+			if (Ec.effectsController != null)
+			{
+				Ec.effectsController.StartFlamesEffect();
+			}
+			if (Ec.audioSource != null)
+			{
+				Ec.audioSource.Stop();
+			}
+			if (Headlight != null)
+			{
+				Headlight.enabled = false;
+			}
+			SoundController.PlaySoundAtPosition(Ec.destroySound, transform.position, 1f, 25f, 500f);
+			if (own)
+			{
+				Owner?.Wrecked(this);
+			}
+			StartCoroutine(Explode());
+		}
+
+		private IEnumerator Explode()
+		{
+			yield return new WaitForSeconds(ExplodeAfter);
+			try
+			{
+				if (Ec.effectsController != null)
+				{
+					Ec.effectsController.StartBigExplosionDestroyedEffect();
+				}
+				SoundController.PlayRandomSoundAtPosition(Ec.explodedSounds, transform.position, 1f, 25f, 500f);
+			}
+			catch (Exception e)
+			{
+				Mod.Log.LogWarning("A traffic car's explosion failed: " + e.Message);
+			}
+			Destroy(gameObject);
+		}
+
+		// ---- the lamps -----------------------------------------------------------------------------------------------------------
 
 		/// <summary>The lamps (renderers with a glowing material that take no paint: head and tail lights), their glowing slots and colours.</summary>
 		private Renderer[] lamps;
@@ -1389,9 +2067,8 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
-		/// Darkens (a parked car) or lights the lamps. The game's car controller lights the tail lamps whenever the brake is on (it turns their
-		/// material's emission keyword on and off), and a parked loose car holds its brake: its lamps' emission colour is made black instead,
-		/// which the controller never touches, so they stay dark whatever it does with the keyword; lit again, the colours come back.
+		/// Darkens or lights the lamps. The game's car controller lights the tail lamps whenever the brake is on (it turns their material's
+		/// emission keyword on and off); the emission colour is set instead, which the controller never touches.
 		/// </summary>
 		internal void Lamps(bool on)
 		{
@@ -1406,7 +2083,6 @@ namespace HalfGripOpenWorld
 				{
 					continue;
 				}
-				// This body's own copies (the controller makes them for the tail lamps anyway).
 				Material[] mats = lamps[i].materials;
 				for (int k = 0; k < lampSlots[i].Length; k++)
 				{
@@ -1419,22 +2095,65 @@ namespace HalfGripOpenWorld
 			}
 		}
 
+		/// <summary>Its headlight on at night (the nearest few: <see cref="TrafficCars"/> decides).</summary>
+		internal void Headlamp(bool on)
+		{
+			if (Headlight != null && Headlight.enabled != on)
+			{
+				Headlight.enabled = on;
+			}
+		}
+
+		// ---- the tyre marks ------------------------------------------------------------------------------------------------------
+
+		private bool interpHeld;
+		private RigidbodyInterpolation interpMode;
+		private ParticleSystem[] particles;
+		private TrailRenderer[] trails;
+		/// <summary>How long the tyre marks stay off and empty after the body was put somewhere new, and after interpolation comes back (seconds).</summary>
+		private const float TrailsOff = 0.3f, TrailsSettle = 0.15f, ShiftHold = 0.3f;
+		/// <summary>Distance (units) past which a move in one frame, or the drawn body from its rigidbody, is a jump.</summary>
+		private const float JumpSlack = 4f;
+		private float trailsOffFor, trailsSettle;
+		private Vector3[] trailLast;
+		private int trailShifts = -1;
+
 		/// <summary>
-		/// After the body was placed: its tyre marks kept empty with interpolation held off (<see cref="TrailsOff"/>), then interpolation back
-		/// on while the marks stay off a while longer (<see cref="TrailsSettle"/>), then the marks back on as the game has them (on unless
-		/// airborne). And every frame the jump guard (<see cref="GuardTrails"/>).
+		/// The tyre marks (the game's trail renderers on the wheels, which its effect controller keeps emitting whenever the wheels are on the
+		/// ground) forgotten after the body is put somewhere new, and kept off and empty for <see cref="TrailsOff"/>: for a frame or two after
+		/// the move the body can still be drawn from the rigidbody's old pose, and the marks drew a line from there across the country.
 		/// </summary>
-		/// <remarks>
-		/// Interpolation and the marks used to come back on the same frame: an interpolated body can be drawn for a frame or two from a pose it
-		/// had before it was put here (the pool's, the scene's origin), and with its marks already on, that frame painted a streak from there
-		/// to here, on the odd swapped car (the owner, after four fixes that each cleared the marks around the move itself).
-		/// </remarks>
+		internal void ClearTrails()
+		{
+			trails ??= GetComponentsInChildren<TrailRenderer>(true);
+			foreach (TrailRenderer t in trails)
+			{
+				if (t != null)
+				{
+					t.emitting = false;
+					t.Clear();
+				}
+			}
+			trailsOffFor = TrailsOff;
+			trailsSettle = 0f;
+			trailShifts = -1;
+			particles ??= GetComponentsInChildren<ParticleSystem>(true);
+			foreach (ParticleSystem ps in particles)
+			{
+				if (ps != null)
+				{
+					ps.Clear(false);
+				}
+			}
+		}
+
+		/// <summary>
+		/// After the body was placed: its tyre marks kept empty with interpolation held off, then interpolation back on while the marks stay
+		/// off a while longer, then the marks back on as the game has them. And every frame the jump guard: over an origin shift, or if the
+		/// drawn body is away from its rigidbody or a wheel moved further than the car's speed allows, the marks are emptied and kept off.
+		/// </summary>
 		private void LateUpdate()
 		{
-			if (settleLater != null && Cc != null && Cc.wheels != null && Cc.wheels.Length > 0 && Cc.wheels[0] != null)
-			{
-				Settle(settleLater);
-			}
 			if (trails == null)
 			{
 				return;
@@ -1442,10 +2161,8 @@ namespace HalfGripOpenWorld
 			if (trailsOffFor > 0f)
 			{
 				trailsOffFor -= Time.deltaTime;
-				ClearParticles();
 				if (trailsOffFor <= 0f && interpHeld)
 				{
-					// Interpolation back first; the marks wait out a few physics steps more, so its history is all from here.
 					interpHeld = false;
 					Rb.interpolation = interpMode;
 					trailsSettle = TrailsSettle;
@@ -1463,44 +2180,11 @@ namespace HalfGripOpenWorld
 						if (t != null)
 						{
 							t.emitting = !Cc.isAirborne;
-							// Emptied again with it on: whatever it kept from before starts nowhere.
 							t.Clear();
 						}
 					}
 				}
 			}
-			GuardTrails();
-		}
-
-		/// <summary>How long the marks stay off after interpolation comes back (seconds: several physics steps).</summary>
-		private const float TrailsSettle = 0.15f;
-		private float trailsSettle;
-
-		/// <summary>The marks off and empty this frame (the game's effect controller turns them on when the wheels land, so each frame).</summary>
-		private void TrailsOffNow()
-		{
-			foreach (TrailRenderer t in trails)
-			{
-				if (t != null)
-				{
-					t.emitting = false;
-					t.Clear();
-				}
-			}
-		}
-
-		/// <summary>Where each mark's wheel was drawn last frame, and the origin shift count then (a shift moves everything: no jump).</summary>
-		private Vector3[] trailLast;
-		private int trailShifts = -1;
-
-		/// <summary>
-		/// The jump guard, whatever moved the body. Runs in LateUpdate, after interpolation has placed the body and before Unity adds this
-		/// frame's points to the marks. If the drawn body is away from its rigidbody (interpolating from a stale pose), or a marked wheel
-		/// went further this frame than the car's speed allows, the marks are emptied and kept off as after a placing: no streak can be
-		/// drawn from where it was to where it is.
-		/// </summary>
-		private void GuardTrails()
-		{
 			if (trailLast == null || trailLast.Length != trails.Length)
 			{
 				trailLast = new Vector3[trails.Length];
@@ -1509,18 +2193,12 @@ namespace HalfGripOpenWorld
 			bool shifted = trailShifts != Origin.Shifts;
 			if (shifted && trailShifts >= 0 && trailsOffFor <= 0f)
 			{
-				// An origin shift: for a few frames after it an interpolated body can still be drawn part of the way back toward where it was
-				// before (the owner's log, 2026-11-23: marks emptied with the wheel 104 to 146 from them, a tenth of the shift, even with
-				// interpolation held off over the shift). The marks are kept off over that time instead, and emptied as they come back.
 				TrailsOffNow();
 				trailsSettle = Mathf.Max(trailsSettle, ShiftHold);
 			}
 			trailShifts = Origin.Shifts;
-			// One physics step's travel is the most interpolation lags by; this is many times that.
 			bool stale = !Rb.isKinematic && (transform.position - Rb.position).sqrMagnitude > JumpSlack * JumpSlack;
-			// A stand-in is kinematic, moved by MovePosition, and may report no speed: allowed a fast car's travel instead.
-			float speed = Rb.isKinematic ? Mathf.Max(Rb.linearVelocity.magnitude, 120f) : Rb.linearVelocity.magnitude;
-			float most = speed * Mathf.Max(Time.deltaTime, Time.fixedDeltaTime) * 2f + JumpSlack;
+			float most = Rb.linearVelocity.magnitude * Mathf.Max(Time.deltaTime, Time.fixedDeltaTime) * 2f + JumpSlack;
 			bool jumped = stale;
 			for (int i = 0; i < trails.Length; i++)
 			{
@@ -1535,633 +2213,33 @@ namespace HalfGripOpenWorld
 				}
 				trailLast[i] = p;
 			}
-			if (!jumped)
+			if (jumped)
 			{
-				// The marks' own points: a segment no car draws in a frame, or a head far from both ends (a point kept from before, which
-				// the drawn line would join to the wheel), is a streak, whatever made it. Emptied before it is drawn again.
-				float seg = most + speed * Time.deltaTime * 2f + 6f;
-				for (int i = 0; i < trails.Length; i++)
+				TrailsOffNow();
+				if (trailsOffFor <= 0f)
 				{
-					string why = Streak(trails[i], seg);
-					if (why != null)
-					{
-						trails[i].Clear();
-						if (!streakLogged)
-						{
-							streakLogged = true;
-							Mod.Info("Traffic: car " + Car + "'s tyre mark emptied (" + why + ")");
-						}
-					}
-				}
-				return;
-			}
-			TrailsOffNow();
-			ClearParticles();
-			if (trailsOffFor <= 0f)
-			{
-				trailsSettle = Mathf.Max(trailsSettle, TrailsSettle);
-			}
-			if (!guardLogged)
-			{
-				guardLogged = true;
-				Mod.Info("Traffic: car " + Car + "'s tyre marks cut at a jump (" + (stale ? "drawn away from its body" : "a wheel moved too far in a frame") + ")");
-			}
-		}
-
-		private bool streakLogged;
-
-		/// <summary>Why trail <paramref name="t"/> holds a streak (a segment at either end longer than <paramref name="seg"/>, or its head that far from both ends), or null.</summary>
-		private static string Streak(TrailRenderer t, float seg)
-		{
-			if (t == null)
-			{
-				return null;
-			}
-			int n = t.positionCount;
-			if (n == 0)
-			{
-				return null;
-			}
-			float seg2 = seg * seg;
-			Vector3 head = t.transform.position;
-			Vector3 first = t.GetPosition(0), last = t.GetPosition(n - 1);
-			// Only while it draws: off (airborne), a mark stays behind as the car flies on.
-			if (t.emitting && (head - first).sqrMagnitude > seg2 && (head - last).sqrMagnitude > seg2)
-			{
-				return "its wheel " + Mathf.Sqrt(Mathf.Min((head - first).sqrMagnitude, (head - last).sqrMagnitude)).ToString("0") + " from its ends";
-			}
-			if (n >= 2)
-			{
-				float a = (t.GetPosition(1) - first).sqrMagnitude, b = (last - t.GetPosition(n - 2)).sqrMagnitude;
-				if (a > seg2 || b > seg2)
-				{
-					return "a segment " + Mathf.Sqrt(Mathf.Max(a, b)).ToString("0") + " long";
-				}
-			}
-			return null;
-		}
-
-		/// <summary>How long the marks stay off after an origin shift (seconds): past the frames and physics steps the shift's interpolation pause lasts.</summary>
-		private const float ShiftHold = 0.3f;
-
-		/// <summary>Distance (units) past which a move in one frame, or the drawn body from its rigidbody, is a jump.</summary>
-		private const float JumpSlack = 4f;
-		private bool guardLogged;
-		internal TrafficDrive.State Drive;
-		internal TrafficDrive.Mover Me;
-		private float offFor, steer;
-		private int gear = -1, pending = -1;
-		private float gearHold, gearNeutral;
-		private bool woken;
-
-		/// <summary>Starts driving car <paramref name="car"/> on leg <paramref name="leg"/> at <paramref name="p"/>, moving at <paramref name="velocity"/>.</summary>
-		internal void Begin(TrafficCars owner, int car, int leg, double p, Vector3 velocity)
-		{
-			Wake(owner, car, leg, p, velocity);
-			profile = TrafficDay.Profile(owner.Day.Legs[leg]);
-			Engine(car);
-		}
-
-		/// <summary>
-		/// Starts as a loose car for car <paramref name="car"/> (contact physics): no driver, braking (to a stop if it was moving at
-		/// <paramref name="velocity"/>), its engine and light off. <paramref name="leg"/> (-1: parked), <paramref name="t"/> (the leg's clock
-		/// where it was drawn), <paramref name="pulling"/> and <paramref name="w"/> are for going back on its timetable untouched.
-		/// </summary>
-		internal void BeginLoose(TrafficCars owner, int car, int leg, double p, double t, bool pulling, double w, Vector3 velocity)
-		{
-			Wake(owner, car, leg, p, velocity);
-			profile = null;
-			Loose = true;
-			LooseLeg = leg;
-			LooseT = t;
-			LooseW = w;
-			LoosePulling = pulling;
-			// A parked car's lamps are dark (it holds its brake, which would light the brake lights); a car braked to a stop keeps them.
-			Lamps(leg >= 0);
-			Cc.brakeAccel = Cc.carStats.brakeDeccel;
-			if (Ec.audioSource != null)
-			{
-				Ec.audioSource.Stop();
-			}
-		}
-
-		/// <summary>What starting to drive and starting loose share: a body of its own (not a stand-in), health full, everything still.</summary>
-		private void Wake(TrafficCars owner, int car, int leg, double p, Vector3 velocity)
-		{
-			Remote = false;
-			Stopped = false;
-			Loose = Touched = settled = false;
-			LooseLeg = -1;
-			looseAge = 0f;
-			Age = 0f;
-			Lamps(true);
-			Rb.isKinematic = false;
-			Owner = owner;
-			Car = car;
-			Leg = leg;
-			P = p;
-			if (!woken)
-			{
-				// Its first waking ran the game's Awakes: the enemy AI set the player's stats on the controller. A plain car's instead.
-				woken = true;
-				Cc.carStats = new CarStats();
-			}
-			Health = Mathf.Max(1f, Cc.carStats.health);
-			Alive = true;
-			Hurt = GaveUp = Hold = false;
-			Ec.alive = true;
-			Drive = default;
-			Drive.WaitNode = -1;
-			offFor = 0f;
-			steer = 0f;
-			gear = pending = -1;
-			gearHold = gearNeutral = 0f;
-			Rb.linearVelocity = velocity;
-			Rb.angularVelocity = Vector3.zero;
-			Cc.engineAccel = 0f;
-			Cc.brakeAccel = 0f;
-			Cc.steeringAngleDeg = 0f;
-			Me = new TrafficDrive.Mover { Car = car, Leg = leg, P = p, V = velocity.magnitude, Physical = true, Edge = -1, Node = -1 };
-		}
-
-		/// <summary>The game's enemy cars play one engine loop each; so do these.</summary>
-		private void Engine(int car)
-		{
-			if (Ec.audioSource != null && Ec.engineSounds != null && Ec.engineSounds.Length > 0)
-			{
-				AudioClip clip = Ec.engineSounds[(car & 0x7fffffff) % Ec.engineSounds.Length];
-				if (Ec.audioSource.clip != clip || !Ec.audioSource.isPlaying)
-				{
-					Ec.audioSource.clip = clip;
-					Ec.audioSource.Play();
+					trailsSettle = Mathf.Max(trailsSettle, TrailsSettle);
 				}
 			}
 		}
 
-		/// <summary>Starts as a stand-in for car <paramref name="car"/>, which another machine drives (inactive until its first state comes).</summary>
-		internal void BeginRemote(TrafficCars owner, int car)
+		private void TrailsOffNow()
 		{
-			if (!woken)
+			foreach (TrailRenderer t in trails)
 			{
-				woken = true;
-				Cc.carStats = new CarStats();
-			}
-			Owner = owner;
-			Car = car;
-			Leg = -1;
-			P = 0.0;
-			Remote = true;
-			Stopped = false;
-			Loose = Touched = false;
-			LooseLeg = -1;
-			Lamps(true);
-			Rb.isKinematic = true;
-			Health = 100f;
-			Alive = true;
-			Hurt = GaveUp = Hold = smoking = false;
-			Ec.alive = true;
-			Play.Clear();
-			coastLeft = 0f;
-			Cc.engineAccel = 0f;
-			Cc.brakeAccel = 0f;
-			Cc.steeringAngleDeg = 0f;
-			Me = new TrafficDrive.Mover { Car = car, Leg = -1, Physical = true, Edge = -1, Node = -1 };
-			if (gameObject.activeSelf)
-			{
-				Engine(car);
-			}
-		}
-
-		/// <summary>This machine handed the car on: a stand-in from here, carrying on as it was going until its new driver's states come.</summary>
-		internal void ToRemote()
-		{
-			coastVelocity = Rb.linearVelocity;
-			coastLeft = (float)TrafficRoom.Playback.Coast;
-			Rb.isKinematic = true;
-			Remote = true;
-			Stopped = false;
-			Hold = false;
-			Play.Clear();
-			Cc.engineAccel = 0f;
-			Cc.brakeAccel = 0f;
-		}
-
-		/// <summary>The car was handed to this machine: its stand-in drives from here, from its newest state (leg, place, health, speed).</summary>
-		internal void FromRemote(int leg, double p)
-		{
-			Vector3 velocity = Vector3.zero;
-			float health = Health;
-			bool hurt = Hurt;
-			if (Play.Count > 0)
-			{
-				TrafficRoom.State s = Play.Newest;
-				velocity = new Vector3(s.Vx, s.Vy, s.Vz);
-				health = s.Health;
-				hurt = s.Hurt;
-			}
-			else if (coastLeft > 0f)
-			{
-				velocity = coastVelocity;
-			}
-			Begin(Owner, Car, leg, p, velocity);
-			Health = Mathf.Max(1f, health);
-			Hurt = hurt;
-			smoking = hurt;
-		}
-
-		/// <summary>A stand-in as something in the way (stopped, or wrecked): where it is, moving as its driver had it.</summary>
-		internal TrafficDrive.Obstacle Obstacle()
-		{
-			Origin.World(Rb.position, out double x, out double z);
-			return new TrafficDrive.Obstacle { X = x, Z = z, Vx = Stopped || !Alive ? 0.0 : Me.V * Me.Hx, Vz = Stopped || !Alive ? 0.0 : Me.V * Me.Hz };
-		}
-
-		/// <summary>Stops driving (back to the pool).</summary>
-		internal void End()
-		{
-			Car = -1;
-			// Into the pool with its tyre marks off and empty, so nothing is painted when it is next put somewhere.
-			ClearTrails();
-			Loose = Touched = false;
-			LooseLeg = -1;
-			if (Remote)
-			{
-				Remote = false;
-				Play.Clear();
-				coastLeft = 0f;
-				Rb.isKinematic = false;
-			}
-			Rb.linearVelocity = Vector3.zero;
-			Rb.angularVelocity = Vector3.zero;
-			if (Ec.audioSource != null)
-			{
-				Ec.audioSource.Stop();
-			}
-			if (Headlight != null)
-			{
-				Headlight.enabled = false;
-			}
-		}
-
-		private void FixedUpdate()
-		{
-			if (Car < 0 || Owner == null || Owner.Day == null)
-			{
-				return;
-			}
-			Age += Time.fixedDeltaTime;
-			if (Remote)
-			{
-				StandIn();
-				return;
-			}
-			if (Loose)
-			{
-				LooseStep();
-				return;
-			}
-			if (!Alive)
-			{
-				Cc.engineAccel = 0f;
-				Cc.brakeAccel = 0f;
-				return;
-			}
-			float dt = Time.fixedDeltaTime;
-			TrafficDay day = Owner.Day;
-			TrafficDay.Leg leg = day.Legs[Leg];
-			Vector3 pos = Rb.position;
-			Origin.World(pos, out double x, out double z);
-			Vector3 f = transform.forward;
-			float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
-			float v = Cc.forwardSpeed;
-			// Searched a little either side of where it was (it moves under a unit a step); wider once it is off its line.
-			P = offFor > 0f ? TrafficDrive.Project(leg, P, x, z, out double side) : TrafficDrive.Project(leg, P, x, z, out side, 6.0, 6.0 + Mathf.Abs(v) * 0.1);
-			offFor = side > 8.0 ? offFor + dt : 0f;
-			if (offFor > 10f)
-			{
-				// Knocked off its road and can't find its way back: it stands where it is until the player goes (then it is retired).
-				GaveUp = true;
-			}
-			Me = new TrafficDrive.Mover { Car = Car, Leg = Leg, P = P, V = v, X = x, Z = z, Hx = f.x / fl, Hz = f.z / fl, Physical = true };
-			TrafficDrive.Prepare(day, ref Me);
-			if (GaveUp || Hold || transform.up.y < 0.5f)
-			{
-				Pedals(0.0, v, dt);
-				Cc.steeringAngleDeg = 0f;
-				return;
-			}
-			double w = Owner.Now;
-			double onP = TrafficDrive.OnTime(leg, w, out double onV);
-			double target = TrafficDrive.Target(day, Me, profile, Owner.Movers, Owner.Obstacles, onP, onV, dt, ref Drive);
-			Steer(leg, pos, v, dt);
-			Pedals(target, v, dt);
-		}
-
-		/// <summary>
-		/// A loose car's physics step: the brakes full on, no engine, wheels straight. Once it first stands still (a moving one braked to a
-		/// stop, a parked one settled on its springs) where it stands is kept, and moved half a unit or turned three degrees from there it
-		/// has been touched.
-		/// </summary>
-		private void LooseStep()
-		{
-			Cc.engineAccel = 0f;
-			Cc.brakeAccel = Alive ? Cc.carStats.brakeDeccel : 0f;
-			Cc.steeringAngleDeg = 0f;
-			looseAge += Time.fixedDeltaTime;
-			if (Touched)
-			{
-				return;
-			}
-			Vector3 pos = Rb.position;
-			Origin.World(pos, out double x, out double z);
-			if (!settled)
-			{
-				if (looseAge >= 0.75f && Rb.linearVelocity.sqrMagnitude < 0.09f && Rb.angularVelocity.sqrMagnitude < 0.01f)
+				if (t != null)
 				{
-					settled = true;
-					restX = x;
-					restZ = z;
-					restY = pos.y;
-					restTurn = Rb.rotation;
-				}
-				return;
-			}
-			double dx = x - restX, dz = z - restZ, dy = pos.y - restY;
-			if (dx * dx + dz * dz + dy * dy > 0.25 || Quaternion.Angle(restTurn, Rb.rotation) > 3f)
-			{
-				Touched = true;
-			}
-		}
-
-		/// <summary>A loose car hit by anything with a body (the player's car, another car, a drawn car's box) has been touched.</summary>
-		private void OnCollisionEnter(Collision c)
-		{
-			if (Loose && !Remote && c.rigidbody != null)
-			{
-				Touched = true;
-			}
-		}
-
-		/// <summary>
-		/// A stand-in's physics step: moved (kinematic, so it pushes and is a wall as another player's car is) to its driver's states played
-		/// back; its place on its leg kept for the drivers here; its smoke and wreck shown as its driver has them.
-		/// </summary>
-		private void StandIn()
-		{
-			Cc.engineAccel = 0f;
-			Cc.brakeAccel = 0f;
-			float dt = Time.fixedDeltaTime;
-			if (Play.Count == 0)
-			{
-				if (coastLeft > 0f)
-				{
-					coastLeft -= dt;
-					Rb.MovePosition(Rb.position + coastVelocity * dt);
-				}
-				return;
-			}
-			if (!Play.Sample(Owner.FixedClock, out TrafficRoom.State s))
-			{
-				return;
-			}
-			Vector3 to = Origin.Local(s.X, s.Y, s.Z);
-			Quaternion q = new Quaternion(s.Qx, s.Qy, s.Qz, s.Qw);
-			if ((to - Rb.position).sqrMagnitude > 10f * 10f)
-			{
-				// A snap (states missed for a while): a jump, not a drive there, with no tyre marks drawn along it.
-				Rb.position = to;
-				Rb.rotation = q;
-				transform.SetPositionAndRotation(to, q);
-				ClearTrails();
-			}
-			else
-			{
-				Rb.MovePosition(to);
-				Rb.MoveRotation(q);
-			}
-			Vector3 f = q * Vector3.forward;
-			float fl = Mathf.Max(1e-4f, Mathf.Sqrt(f.x * f.x + f.z * f.z));
-			Leg = s.Leg;
-			P = s.P;
-			Stopped = s.Stopped;
-			Loose = s.Loose;
-			Touched = s.Touched;
-			// Another machine's parked loose car: dark, as there.
-			Lamps(!(s.Loose && s.Leg < 0));
-			if (Loose && Ec.audioSource != null && Ec.audioSource.isPlaying)
-			{
-				// Another machine's loose car: parked or stopped, its engine off.
-				Ec.audioSource.Stop();
-			}
-			Me = new TrafficDrive.Mover { Car = Car, Leg = s.Leg, P = s.P, V = Mathf.Sqrt(s.Vx * s.Vx + s.Vz * s.Vz), X = s.X, Z = s.Z, Hx = f.x / fl, Hz = f.z / fl, Physical = true };
-			if (s.Leg >= 0 && s.Leg < Owner.Day.Legs.Count)
-			{
-				TrafficDrive.Prepare(Owner.Day, ref Me);
-			}
-			else
-			{
-				Me.Leg = -1;
-			}
-			Health = s.Health;
-			if (s.Hurt && !smoking && Alive)
-			{
-				smoking = true;
-				Hurt = true;
-				if (Ec.effectsController != null)
-				{
-					Ec.effectsController.StartSmokeEmission();
+					t.emitting = false;
+					t.Clear();
 				}
 			}
-			if (!s.Alive && Alive)
-			{
-				Wreck(false);
-			}
-		}
-
-		/// <summary>For a point ahead on its lane, further the faster it goes: the signed angle to it times a gain (more for small angles), smoothed.</summary>
-		private void Steer(TrafficDay.Leg leg, Vector3 pos, float v, float dt)
-		{
-			double ahead = Math.Max(10.0, Math.Min(45.0, 8.0 + 0.6 * Math.Max(0f, v)));
-			TrafficDrive.Line(leg, P + ahead, out double tx, out double tz, out double _, out double _);
-			Vector3 to = Origin.Local(tx, pos.y, tz) - pos;
-			to.y = 0f;
-			Vector3 f = transform.forward;
-			f.y = 0f;
-			if (to.sqrMagnitude < 1e-4f || f.sqrMagnitude < 1e-6f)
-			{
-				return;
-			}
-			float angle = Vector3.SignedAngle(f, to, Vector3.up);
-			float gain = Mathf.Lerp(0.7f, 1f, Mathf.InverseLerp(5f, 25f, Mathf.Abs(angle)));
-			float want = Mathf.Clamp(angle * gain, -45f, 45f);
-			steer = Mathf.Lerp(steer, want, Mathf.Clamp01(dt * 8f));
-			Cc.steeringAngleDeg = steer;
-		}
-
-		/// <summary>Engine, brake and gear for target speed <paramref name="target"/> (the game's enemy idea in our own words: the gear that pulls hardest, a gap in neutral to change).</summary>
-		private void Pedals(double target, float v, float dt)
-		{
-			CarStats stats = Cc.carStats;
-			gearHold = Mathf.Max(0f, gearHold - dt);
-			gearNeutral = Mathf.Max(0f, gearNeutral - dt);
-			if (target < 0.3 && v < 1f)
-			{
-				// Standing: held on the brake.
-				Cc.engineAccel = 0f;
-				Cc.brakeAccel = stats.brakeDeccel;
-				return;
-			}
-			if (v > target + 0.5)
-			{
-				Cc.engineAccel = 0f;
-				Cc.brakeAccel = Mathf.Min(stats.brakeDeccel, (float)(v - target) * 3f + 2f);
-				return;
-			}
-			if (v < target - 0.5)
-			{
-				int best = -1;
-				float most = 0f;
-				for (int i = 0; i < stats.gearbox.ForwardCount; i++)
-				{
-					float a = AccelInGear(stats, i, v);
-					if (a > most)
-					{
-						most = a;
-						best = i;
-					}
-				}
-				if (best >= 0)
-				{
-					if (gear < 0)
-					{
-						gear = best;
-						gearHold = GearHold;
-					}
-					else if (pending >= 0)
-					{
-						if (gearNeutral <= 0f)
-						{
-							gear = pending;
-							pending = -1;
-							gearHold = GearHold;
-						}
-					}
-					else if (gearHold <= 0f && best != gear)
-					{
-						pending = best;
-						gearNeutral = GearGap;
-					}
-				}
-				float pedal = Mathf.Clamp01((float)(target - v) / 4f + 0.3f);
-				Cc.engineAccel = gearNeutral > 0f ? 0f : AccelInGear(stats, gear, v) * pedal;
-				Cc.brakeAccel = 0f;
-				return;
-			}
-			Cc.engineAccel = 0f;
-			Cc.brakeAccel = 0f;
-		}
-
-		/// <summary>The engine's pull in gear <paramref name="g"/> (0-based) at speed <paramref name="v"/>: the torque curve at the engine's share of its top, times the ratio.</summary>
-		private static float AccelInGear(CarStats stats, int g, float v)
-		{
-			if (g < 0 || stats.gearbox == null || stats.torqueCurve == null)
-			{
-				return 0f;
-			}
-			float ratio = stats.gearbox.Forward(g + 1);
-			float rev = Mathf.Max(0f, v) / Mathf.Max(1f, stats.speedMultiplier) * ratio;
-			if (rev >= 1f)
-			{
-				return 0f;
-			}
-			return Mathf.Max(0f, stats.torqueCurve.Evaluate(rev) * ratio * stats.engineAccel);
-		}
-
-		/// <summary>A hit (the player's guns, rockets, rams, crashes): smoke while it has health, the game's wreck when it has none.</summary>
-		internal void Damage(float amount)
-		{
-			if (!Alive || amount <= 0f)
-			{
-				return;
-			}
-			Hurt = true;
-			Touched |= Loose;
-			Health -= amount;
-			if (Health > 0f)
-			{
-				if (Ec.effectsController != null)
-				{
-					Ec.effectsController.StartSmokeEmission();
-				}
-				return;
-			}
-			Wreck(true);
-		}
-
-		/// <summary>A stand-in whose driver wrecked the car: the wreck shown here, where the stand-in is.</summary>
-		internal void ShowWreck()
-		{
-			if (Alive)
-			{
-				Wreck(false);
-			}
-		}
-
-		/// <summary>The game's wreck look (flames, the destroy sound), exploding and gone after <see cref="ExplodeAfter"/>; retired from the day if this machine drove it (<paramref name="own"/>).</summary>
-		private void Wreck(bool own)
-		{
-			Alive = false;
-			Ec.alive = false;
-			Cc.engineAccel = 0f;
-			Cc.brakeAccel = 0f;
-			if (Ec.damageVisuals != null)
-			{
-				Ec.damageVisuals.SetWrecked();
-			}
-			if (Ec.effectsController != null)
-			{
-				Ec.effectsController.StartFlamesEffect();
-			}
-			if (Ec.audioSource != null)
-			{
-				Ec.audioSource.Stop();
-			}
-			if (Headlight != null)
-			{
-				Headlight.enabled = false;
-			}
-			SoundController.PlaySoundAtPosition(Ec.destroySound, transform.position, 1f, 25f, 500f);
-			if (own)
-			{
-				Owner?.Wrecked(this);
-			}
-			StartCoroutine(Explode());
-		}
-
-		private IEnumerator Explode()
-		{
-			yield return new WaitForSeconds(ExplodeAfter);
-			try
-			{
-				if (Ec.effectsController != null)
-				{
-					Ec.effectsController.StartBigExplosionDestroyedEffect();
-				}
-				SoundController.PlayRandomSoundAtPosition(Ec.explodedSounds, transform.position, 1f, 25f, 500f);
-			}
-			catch (Exception e)
-			{
-				Mod.Log.LogWarning("A traffic car's explosion failed: " + e.Message);
-			}
-			Destroy(gameObject);
 		}
 	}
 
 	/// <summary>
-	/// Every hit on an enemy car reaches it through <see cref="EnemyController.TakeDamage(float, bool)"/> (the guns, rockets, rams,
-	/// spikes, blasts, the player's crashes). A traffic car takes it as its own (<see cref="TrafficBody.Damage"/>): it wrecks without
-	/// counting as a kill (no <c>EnemyKilled</c> signal, so no heal, ammo, kill stats or feats; no lifesteal, combo or "WRECKED"). A hit on
-	/// a stand-in goes to the machine that drives the car (in a room), which shows the smoke and the wreck to everybody through its states.
+	/// Every hit on an enemy car reaches it through <see cref="EnemyController.TakeDamage(float, bool)"/> (the guns, rockets, rams, spikes,
+	/// blasts, the player's crashes). A traffic car takes it as its own (<see cref="TrafficBody.Damage"/>): it wrecks without counting as a
+	/// kill (no <c>EnemyKilled</c> signal, so no heal, ammo, kill stats or feats; no lifesteal, combo or "WRECKED").
 	/// </summary>
 	[HarmonyPatch(typeof(EnemyController), nameof(EnemyController.TakeDamage), new[] { typeof(float), typeof(bool) })]
 	internal static class TrafficDamagePatch
@@ -2172,14 +2250,7 @@ namespace HalfGripOpenWorld
 			{
 				return true;
 			}
-			if (body.Remote)
-			{
-				body.Owner?.RemoteHit(body.Car, amount);
-			}
-			else
-			{
-				body.Damage(amount);
-			}
+			body.Damage(amount);
 			return false;
 		}
 	}

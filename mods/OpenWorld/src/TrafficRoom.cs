@@ -5,131 +5,75 @@ using System.IO;
 namespace HalfGripOpenWorld
 {
 	/// <summary>
-	/// Stage 4 of the traffic plan: the traffic in a room. Every machine has the same day (from the room's seed); what differs is which
-	/// cars are physics cars and where those are, so the room agrees on three things, the room's host (which never changes: the room ends
-	/// when it leaves) settling each:
+	/// The traffic of a race in a room, in lockstep (the rework's phase 6, <c>docs/TRAFFIC_REWORK.md</c> §4 Rooms): every machine runs the
+	/// whole simulation (<see cref="TrafficLive"/>, pure and deterministic) from the same inputs, and the room's host settles the inputs.
 	///
-	/// - **Who drives each physics car.** Only a machine with the ground loaded under a car can drive it, and only its player's
-	///   surroundings are loaded, so the player nearest a car drives it. A machine asks the host for a car (<see cref="Claim"/>) when its
-	///   player is the nearest to it; the host grants the first claim on a car nobody drives (the car's <see cref="Car.Gen"/> must match,
-	///   so a claim made before a change is refused) and tells everybody. The driver gives the car back to its timetable with a ledger
-	///   entry (<see cref="Release"/>: late by D, or retired), or hands it to a player now clearly nearer (<see cref="Hand"/>); the host
-	///   settles both and tells everybody. A machine never drives a car before the host's grant reaches it (alone, the host is this
-	///   machine and grants at once), so two machines never drive one car. A player who leaves gives back every car they drove.
-	/// - **The lateness ledger** (<see cref="TrafficLate"/>): its entries are the room's (a release's entry, a car held back in its space,
-	///   a late car caught up in the background). A machine applies its own at once and sends it; the host applies it and sends it to
-	///   everybody (the sender's own put right, if it differs). Catching up in the background is the host's alone, from where every
-	///   player is (a car nobody can see). Hiding a drawn car is only what one machine draws, so it is not sent.
-	/// - **The clock.** The day runs on the race's clock, which each machine starts as its race starts and which long frames hold back, so
-	///   machines drift apart; each takes the host's (<see cref="ClockOf"/>), learnt from the host's states.
+	/// <para>Each machine sends the host its inputs (<see cref="TrafficLive.Inputs"/>: its player's place and car, its loose cars' bodies, the
+	/// changes its game made and its physics cars' readings, <see cref="TrafficLive.TakeOutgoing"/>) a few times a step. The host closes each
+	/// step's bundle as the step is due on its clock, with whatever has come (a late input goes into the next; a machine not heard from is
+	/// held where it was last heard), sends it to everybody and applies it itself, read back from the bytes it sent so its numbers are the
+	/// others' to the last bit. Another machine runs a step only on the host's bundle for it, a little behind the host. Who drives a physics
+	/// car is settled in the simulation itself (the first take in a step wins, <see cref="TrafficLive.DriverOf"/>), so the same everywhere.</para>
 	///
-	/// Each driver sends its cars' states about 15 times a second, unreliably (<see cref="WriteStates"/>), with its player's place and its
-	/// clocks; the others show a stand-in played back a little behind them (<see cref="Playback"/>). Hits on a stand-in go to its driver
-	/// (<see cref="Damage"/>). Reliable messages come in order from each sender (Steam's), so the host's come in the order it settled them.
+	/// <para>Every <see cref="HashEvery"/> steps the bundle carries a hash of the host's state before it (<see cref="TrafficLive.Hash"/>); a
+	/// machine whose own differs is out of step and asks for the whole state again. A machine whose traffic is built (or built late) says
+	/// Hello with the step it is at: the host sends the bundles since then if it still has them, else its whole state
+	/// (<see cref="TrafficState"/>) at the step it is at, and the bundles from there come as to everybody. A machine leaving: the host puts a
+	/// <see cref="TrafficLive.Input.Left"/> in the next bundle (its bodies given back, its held cars let go). The room's host never changes
+	/// (the room ends when it leaves).</para>
 	///
-	/// No Unity types: <c>tools/trafficsim</c> drives it on pretend machines over a pretend network.
+	/// <para>Messages larger than one reliable message (<see cref="MostReliable"/>) go in pieces. Messages come in order from each sender
+	/// (Steam's reliable messages). No Unity types: <c>tools/trafficsim</c>'s room check drives it on pretend machines over a pretend network.</para>
 	/// </summary>
 	internal sealed class TrafficRoom
 	{
-		/// <summary>The first byte of every traffic message (never an <see cref="EventRoom.Version"/> or <see cref="DeerRoom.Tag"/>).</summary>
-		internal const byte Tag = 0x7A;
+		/// <summary>The first byte of every traffic message (never an <see cref="EventRoom.Version"/> nor <see cref="DeerRoom.Tag"/>).</summary>
+		internal const byte Tag = 0x7B;
 
 		/// <summary>The messages' layout. Raise it with any change to what they carry.</summary>
-		internal const byte Version = 2;
+		internal const byte Version = 3;
 
-		/// <summary>A claim not answered in this long (seconds) is given up (the host refused it by saying nothing: another drives the car).</summary>
-		internal const double ClaimWait = 2.0;
+		/// <summary>The most bytes in one reliable message (HalfGripTools' limit, as the old room's) and one unreliable (its <c>Net.MaxUnreliable</c> is 1100).</summary>
+		internal const int MostReliable = 3800, MostUnreliable = 1100;
 
-		/// <summary>A player's place not heard for this long (seconds) is not counted (a machine stalled, or gone).</summary>
-		internal const double PlayerStale = 3.0;
+		/// <summary>How often the host's bundle carries its state's hash (steps: 5 s of the race).</summary>
+		internal const int HashEvery = 20;
 
-		/// <summary>The most bytes in one unreliable message (HalfGripTools' <c>Net.MaxUnreliable</c> is 1100) and one reliable (3800).</summary>
-		internal const int MostUnreliable = 1100, MostReliable = 3800;
+		/// <summary>How many past bundles the host keeps for a machine catching up (steps: a minute of the race).</summary>
+		internal const int KeepSteps = 240;
+
+		/// <summary>
+		/// How often a machine sends its inputs with no change to send (seconds of its own clock): twice a step, so its player's place is in
+		/// every bundle. Its physics cars' readings go once a bundle come from the host (<see cref="readsDue"/>; only the newest counts).
+		/// </summary>
+		internal const double SendEvery = Meso.Step * 0.5;
+
+		/// <summary>A machine draws a stand-in of a car within this of its player (units, past the physics cars' reach).</summary>
+		internal const double StandInNear = 500.0;
+
+		/// <summary>
+		/// A body's states go out only while another player is within this of it (units): past <see cref="StandInNear"/>, with room for that
+		/// player coming on between steps. Most bodies are near only their own driver's player, so most states went to nobody.
+		/// </summary>
+		internal const double StatesNear = StandInNear + 100.0;
 
 		private enum Msg : byte
 		{
-			Claim = 1,
-			Grant = 2,
-			Release = 3,
-			Released = 4,
-			Hand = 5,
-			Damage = 6,
-			Ledger = 7,
-			LedgerSet = 8,
-			Hello = 9,
-			Snapshot = 10,
-			States = 11,
+			/// <summary>A machine's inputs, to the host.</summary>
+			Inputs = 1,
+			/// <summary>A step's bundle, from the host.</summary>
+			Bundle = 2,
+			/// <summary>A machine's traffic is ready at a step (-1: out of step, send the state), to the host.</summary>
+			Hello = 3,
+			/// <summary>The host's whole traffic at a step, to one machine.</summary>
+			State = 4,
+			/// <summary>A piece of a message too big for one.</summary>
+			Piece = 5,
+			/// <summary>A machine's bodies' states (the cars it drives, holds or has lying loose), to everybody, unreliably.</summary>
+			States = 6,
+			/// <summary>A hit on a stand-in, to the machine with the car's body.</summary>
+			Damage = 7,
 		}
-
-		/// <summary>What happens to a car's ledger entry.</summary>
-		internal enum OpKind : byte
-		{
-			/// <summary>Nothing (a release that leaves the car as it is).</summary>
-			None = 0,
-			/// <summary>Late by D seconds on leg Leg from sim time W (negative: a little early). Also a car held back in its space.</summary>
-			Late = 1,
-			/// <summary>Gone for the rest of the race (wrecked, or knocked off its road). D is <see cref="Wrecked"/> for a wreck (its stand-ins burn where they are).</summary>
-			Retire = 2,
-			/// <summary>Back on the day (caught up in the background, or late by too little to keep).</summary>
-			OnTime = 3,
-		}
-
-		/// <summary>A retirement's D for a wreck: the stand-ins elsewhere burn and explode where they are rather than go.</summary>
-		internal const double Wrecked = 1.0;
-
-		/// <summary>One change to a car's ledger entry.</summary>
-		internal struct Op
-		{
-			public OpKind Kind;
-			public int Leg;
-			public double W, D;
-
-			internal bool Same(Op o) => Kind == o.Kind && Leg == o.Leg && W == o.W && D == o.D;
-
-			public override string ToString()
-			{
-				switch (Kind)
-				{
-					case OpKind.Late:
-						return (D >= 0.0 ? D.ToString("0.0") + " s late" : (-D).ToString("0.0") + " s early") + " on leg " + Leg;
-					case OpKind.Retire:
-						return D == Wrecked ? "wrecked" : "retired";
-					case OpKind.OnTime:
-						return "on time";
-					default:
-						return "as it was";
-				}
-			}
-		}
-
-		/// <summary>What the room knows of a car: who drives it (0: nobody, it is on its timetable), how many times that has changed, its ledger entry.</summary>
-		internal struct Car
-		{
-			public ulong Driver;
-			public int Gen;
-			public Op Op;
-		}
-
-		/// <summary>A physics car's state as its driver sends it: world coordinates, the driver's real clock.</summary>
-		internal struct State
-		{
-			public int Car, Gen, Leg;
-			public float X, Y, Z, Qx, Qy, Qz, Qw, Vx, Vy, Vz, P, Health;
-			public byte Flags;
-			/// <summary>The driver's real clock when it was sent (for the playback; each machine's own clock, not shared).</summary>
-			public double Stamp;
-
-			internal bool Alive => (Flags & 1) != 0;
-			internal bool Hurt => (Flags & 2) != 0;
-			/// <summary>Stopped by its driver (held, or given up): a wall, not a mover.</summary>
-			internal bool Stopped => (Flags & 4) != 0;
-			/// <summary>A loose car (contact physics: no driver, on its brakes where it was drawn), and whether it has been knocked since.</summary>
-			internal bool Loose => (Flags & 8) != 0;
-			internal bool Touched => (Flags & 16) != 0;
-		}
-
-		/// <summary>The state's flags. Loose and touched came with layout <see cref="Version"/> 2.</summary>
-		internal const byte FlagAlive = 1, FlagHurt = 2, FlagStopped = 4, FlagLoose = 8, FlagTouched = 16;
 
 		/// <summary>How the room's messages go (the game's network, or a pretend one).</summary>
 		internal interface ILink
@@ -137,794 +81,867 @@ namespace HalfGripOpenWorld
 			/// <summary>This machine settles (the room's host, or alone).</summary>
 			bool IsHost { get; }
 
-			/// <summary>This machine's player id (alone: anything but 0).</summary>
+			/// <summary>This machine's id in the room (never 0).</summary>
 			ulong Local { get; }
 
 			void ToHost(byte[] data);
 
-			void ToAll(byte[] data, bool reliable);
+			void ToAll(byte[] data);
 
 			void ToOne(ulong to, byte[] data);
+
+			/// <summary>To everybody unreliably (the stand-ins' states: one lost is not missed, the next comes soon).</summary>
+			void ToAllFast(byte[] data);
 		}
 
-		internal readonly int Seed;
 		private readonly ILink link;
-		private readonly Dictionary<int, Car> cars = new Dictionary<int, Car>();
-		/// <summary>This machine's claims waiting for the host: car, and the real time it was made.</summary>
-		private readonly Dictionary<int, double> claims = new Dictionary<int, double>();
-		/// <summary>Where each player is (world x, z), as last heard, and when (this machine's real clock).</summary>
-		private readonly Dictionary<ulong, (double x, double z, double at)> players = new Dictionary<ulong, (double, double, double)>();
-		/// <summary>The host's clock: the best (least delayed) recent reading of host sim time minus this machine's, and when it was taken.</summary>
-		private readonly List<(double offset, double at)> clockSamples = new List<(double, double)>();
-		private double offset, offsetTarget;
-		private bool offsetKnown;
-		private readonly List<int> scratch = new List<int>();
+		private TrafficLive live;
 
-		/// <summary>A car's driver changed (car, the new driver, the old). The new driver makes it a physics car; others a stand-in.</summary>
-		internal Action<int, ulong, ulong> DriverChanged;
+		/// <summary>The host: machines in the bundles' order (this one first), the inputs come from each since the last bundle, the last heard.</summary>
+		private readonly List<ulong> order = new List<ulong>();
+		private readonly Dictionary<ulong, TrafficLive.Inputs> came = new Dictionary<ulong, TrafficLive.Inputs>();
+		private readonly Dictionary<ulong, TrafficLive.Inputs> heard = new Dictionary<ulong, TrafficLive.Inputs>();
+		private readonly List<ulong> left = new List<ulong>();
+		private readonly HashSet<ulong> gone = new HashSet<ulong>();
+		private readonly Dictionary<long, byte[]> sent = new Dictionary<long, byte[]>();
 
-		/// <summary>A car's ledger entry changed: apply it (car, entry).</summary>
-		internal Action<int, Op> LedgerChanged;
+		/// <summary>Another machine: the host's bundles come and not yet run, and whether it waits for the host's state.</summary>
+		private readonly Dictionary<long, (TrafficLive.Bundle b, bool hasHash, ulong hash)> bundles = new Dictionary<long, (TrafficLive.Bundle, bool, ulong)>();
+		private bool awaitingState;
+		private double lastSent = double.NegativeInfinity;
+		/// <summary>
+		/// Another machine: its readings may go with its next inputs (a bundle has come since they last went, so the host has closed one: those
+		/// sent before are in it or wait for the next). Once a step, not twice, but never a step without.
+		/// </summary>
+		private bool readsDue = true;
 
-		/// <summary>A hit on a car this machine drives, from a stand-in on another machine (car, amount).</summary>
+		/// <summary>Pieces of messages being put back together, by sender and message.</summary>
+		private readonly Dictionary<(ulong from, int id), byte[][]> pieces = new Dictionary<(ulong, int), byte[][]>();
+		private int nextPieceId;
+
+		/// <summary>
+		/// The host's state came (another machine: as it joined, or found out of step) at the step given: the caller loads it
+		/// (<see cref="TrafficState.Load"/>, a worker's job in the game) and gives the loaded traffic to <see cref="Attach"/>.
+		/// </summary>
+		internal Action<long, byte[]> StateCame;
+
+		/// <summary>A body's state from machine <paramref name="from"/> (checked for sense, not for who has the car: the caller asks the simulation, <see cref="TrafficLive.HasBodyOf"/>).</summary>
+		internal Action<ulong, State> BodyCame;
+
+		/// <summary>A hit on a car whose body this machine has, from a stand-in on another (car, amount).</summary>
 		internal Action<int, float> Damaged;
 
-		/// <summary>A state of a car another machine drives (checked: from its driver, of its present drive).</summary>
-		internal Action<State> StateCame;
+		/// <summary>For the log and trafficsim: bundles closed (host) or run, states sent, times found out of step, pieces sent; bodies' states in and hits sent.</summary>
+		internal int Bundles, StatesSent, OutOfStep, PiecesSent, BundlesResent, BodiesIn, HitsSent;
 
-		/// <summary>On the host, a player left: the entry each of their cars goes back to its timetable with, from its last state (car).</summary>
-		internal Func<int, Op> LastOp;
-
-		/// <summary>Counts for the log and the overlay: claims made, granted to this machine, refused (given up), hand-overs in and out.</summary>
-		internal int Claimed, Granted, GaveUp, HandedIn, HandedOut, StatesIn, StatesStale;
-
-		internal TrafficRoom(int seed, ILink link)
+		internal TrafficRoom(ILink link)
 		{
-			Seed = seed;
 			this.link = link;
 		}
 
 		internal bool IsHost => link.IsHost;
 
-		internal ulong Local => link.Local;
+		/// <summary>The traffic this room runs (null before it is built or while a state is loading).</summary>
+		internal TrafficLive Live => live;
 
-		/// <summary>Who drives car <paramref name="car"/> (0: nobody).</summary>
-		internal ulong DriverOf(int car) => cars.TryGetValue(car, out Car c) ? c.Driver : 0UL;
+		/// <summary>Whether this machine waits for the host's state (its traffic stands still meanwhile).</summary>
+		internal bool AwaitingState => awaitingState;
 
-		internal bool Drives(int car) => DriverOf(car) == link.Local;
+		/// <summary>How many of the host's bundles have come and wait to be run (another machine).</summary>
+		internal int BundlesWaiting => bundles.Count;
 
-		/// <summary>Driven by another machine (shown here as a stand-in).</summary>
-		internal bool Remote(int car)
+		/// <summary>
+		/// The room's traffic from now on (built at the race's start, or loaded from the host's state): the host's paced by its clock and closing
+		/// a bundle for each step, another machine's run on the host's bundles, and the host told where it is.
+		/// </summary>
+		internal void Attach(TrafficLive l)
 		{
-			ulong d = DriverOf(car);
-			return d != 0UL && d != link.Local;
+			live = l;
+			live.Local = link.Local;
+			if (link.IsHost)
+			{
+				live.Leads = true;
+				live.Source = Close;
+				if (!order.Contains(link.Local))
+				{
+					order.Insert(0, link.Local);
+				}
+				return;
+			}
+			live.Leads = false;
+			live.Source = Next;
+			awaitingState = false;
+			List<long> old = new List<long>();
+			foreach (long s in bundles.Keys)
+			{
+				if (s < live.Steps)
+				{
+					old.Add(s);
+				}
+			}
+			foreach (long s in old)
+			{
+				bundles.Remove(s);
+			}
+			Send(link.ToHost, Hello(live.Steps));
 		}
 
-		internal int GenOf(int car) => cars.TryGetValue(car, out Car c) ? c.Gen : 0;
-
-		internal bool Claiming(int car) => claims.ContainsKey(car);
-
-		/// <summary>This machine handed car <paramref name="car"/> on and waits to hear it settled (its stand-in carries on meanwhile).</summary>
-		internal bool Handing(int car) => handing.Contains(car);
-
-		internal int Claims => claims.Count;
-
-		/// <summary>The cars every machine knows a driver for, with them (for the sim).</summary>
-		internal IEnumerable<KeyValuePair<int, Car>> Cars => cars;
-
-		// ---- the players --------------------------------------------------------------------------------------------------
-
-		/// <summary>This machine's player is at (x, z) (world), at real time <paramref name="now"/>.</summary>
-		internal void Me(double x, double z, double now)
+		/// <summary>The traffic let go (the race over): nothing runs or is sent.</summary>
+		internal void Detach()
 		{
-			players[link.Local] = (x, z, now);
+			if (live != null)
+			{
+				live.Source = null;
+				live.Leads = false;
+			}
+			live = null;
 		}
 
-		/// <summary>A player left the room. On the host, every car they drove goes back on its timetable (from its last state, if known).</summary>
-		internal void PlayerLeft(ulong id)
+		/// <summary>
+		/// Each frame, before the traffic steps: another machine sends its inputs to the host (at once if its game made a change, else every
+		/// <see cref="SendEvery"/> of its clock <paramref name="now"/>, seconds).
+		/// </summary>
+		internal void Tick(double now)
 		{
-			players.Remove(id);
-			gone.Add(id);
-			if (!link.IsHost)
+			if (live == null || link.IsHost || awaitingState)
 			{
 				return;
 			}
-			scratch.Clear();
-			foreach (KeyValuePair<int, Car> kv in cars)
+			if (live.ChangesQueued == 0 && now - lastSent < SendEvery && now >= lastSent)
 			{
-				if (kv.Value.Driver == id)
-				{
-					scratch.Add(kv.Key);
-				}
+				return;
 			}
-			scratch.Sort();
-			foreach (int car in scratch)
+			lastSent = now;
+			// The readings with any change (a give-back goes with its car's last reading, as before), else once a bundle.
+			bool reads = (readsDue || live.ChangesQueued > 0) && live.ReadsQueued;
+			if (reads)
 			{
-				Op op = LastOp != null ? LastOp(car) : default;
-				Settle(car, cars[car].Gen, 0UL, op, true);
+				readsDue = false;
+			}
+			TrafficLive.Inputs o = live.TakeOutgoing(reads);
+			using (MemoryStream m = new MemoryStream(256))
+			using (BinaryWriter w = new BinaryWriter(m))
+			{
+				Head(w, Msg.Inputs);
+				w.Write(live.Steps);
+				WriteInputs(w, o);
+				w.Flush();
+				Send(link.ToHost, m.ToArray());
 			}
 		}
 
-		/// <summary>A player joined (or came back): their claims are heard again.</summary>
+		/// <summary>The host: machine <paramref name="id"/> left the room; its bodies are given back and its held cars let go in the next bundle.</summary>
+		internal void PlayerLeft(ulong id)
+		{
+			if (!link.IsHost || id == link.Local)
+			{
+				return;
+			}
+			order.Remove(id);
+			came.Remove(id);
+			heard.Remove(id);
+			gone.Add(id);
+			if (!left.Contains(id))
+			{
+				left.Add(id);
+			}
+		}
+
+		/// <summary>The host: machine <paramref name="id"/> joined the room (again): its messages count from now on.</summary>
 		internal void PlayerJoined(ulong id)
 		{
 			gone.Remove(id);
 		}
 
-		/// <summary>Players who left: what still comes from them (sent before they went) is not settled.</summary>
-		private readonly HashSet<ulong> gone = new HashSet<ulong>();
+		// ---- the host --------------------------------------------------------------------------------------------------------
 
 		/// <summary>
-		/// Whether this machine's player is the nearest to (x, z) of the players heard from lately (the lower id at the same distance), so
-		/// the machine that should drive a car is the one that claims it. Each machine knows the others' places a little late, so two may
-		/// both think so for a moment: the host takes the first claim.
+		/// The host's bundle for step <paramref name="step"/>, closed as the step is due: its own inputs first (with any machines that left),
+		/// then every machine's come since the last (or as last heard); sent to everybody and applied here as read back from the bytes.
 		/// </summary>
-		internal bool Nearest(double x, double z, double now)
+		private TrafficLive.Bundle Close(long step)
 		{
-			if (!players.TryGetValue(link.Local, out var me))
+			TrafficLive.Bundle b = new TrafficLive.Bundle { Step = step };
+			TrafficLive.Inputs own = live.TakeOutgoing();
+			if (left.Count > 0)
 			{
-				return false;
+				List<TrafficLive.Change> leaving = new List<TrafficLive.Change>();
+				foreach (ulong id in left)
+				{
+					leaving.Add(new TrafficLive.Change { What = TrafficLive.Input.Left, Car = -1, Who = id });
+				}
+				own.Changes.InsertRange(0, leaving);
+				left.Clear();
 			}
-			double mine = Dist(me.x, me.z, x, z);
-			foreach (KeyValuePair<ulong, (double x, double z, double at)> kv in players)
+			b.Machines.Add(own);
+			foreach (ulong id in order)
 			{
-				if (kv.Key == link.Local || now - kv.Value.at > PlayerStale)
+				if (id == link.Local)
 				{
 					continue;
 				}
-				double d = Dist(kv.Value.x, kv.Value.z, x, z);
-				if (d < mine || (d == mine && kv.Key < link.Local))
+				if (came.TryGetValue(id, out TrafficLive.Inputs got))
 				{
-					return false;
+					b.Machines.Add(got);
+					heard[id] = got;
+				}
+				else if (heard.TryGetValue(id, out TrafficLive.Inputs last))
+				{
+					// Not heard since the last bundle (stalled, or its messages late): its player held where it was last heard.
+					TrafficLive.Inputs held = new TrafficLive.Inputs { From = id, HasPlayer = last.HasPlayer, PX = last.PX, PZ = last.PZ, HasBody = last.HasBody, Body = last.Body };
+					held.Others.AddRange(last.Others);
+					b.Machines.Add(held);
 				}
 			}
-			return true;
+			came.Clear();
+			bool hasHash = step % HashEvery == 0;
+			ulong hash = hasHash ? live.Hash() : 0UL;
+			byte[] data = WriteBundle(b, hasHash, hash);
+			sent[step] = data;
+			sent.Remove(step - KeepSteps);
+			Send(link.ToAll, data);
+			Bundles++;
+			// Applied as every other machine reads it (floats as sent).
+			ReadBundle(data, out TrafficLive.Bundle back, out _, out _);
+			return back;
 		}
 
-		/// <summary>
-		/// For a car this machine drives at (x, z): the player to hand it to (0: keep it). Another player within <paramref name="reach"/> of it
-		/// when this one is past it, or one under half as far when this one is more than <paramref name="close"/> away: loose, so a car is not
-		/// handed back and forth (hits don't need the hitter to drive).
-		/// </summary>
-		internal ulong HandTo(double x, double z, double now, double reach, double close)
+		/// <summary>The host: machine <paramref name="from"/>'s traffic is ready at step <paramref name="at"/> (-1: out of step).</summary>
+		private void HelloFrom(ulong from, long at)
 		{
-			if (!players.TryGetValue(link.Local, out var me))
+			if (gone.Contains(from))
 			{
-				return 0UL;
+				return;
 			}
-			double mine = Dist(me.x, me.z, x, z);
-			ulong best = 0UL;
-			double bestD = double.MaxValue;
-			foreach (KeyValuePair<ulong, (double x, double z, double at)> kv in players)
+			if (!order.Contains(from))
 			{
-				if (kv.Key == link.Local || now - kv.Value.at > PlayerStale)
+				order.Add(from);
+			}
+			if (live == null)
+			{
+				return;
+			}
+			long now = live.Steps;
+			if (at >= 0 && at <= now && (at == now || sent.ContainsKey(at)))
+			{
+				bool all = true;
+				for (long s = at; s < now; s++)
 				{
-					continue;
+					all &= sent.ContainsKey(s);
 				}
-				double d = Dist(kv.Value.x, kv.Value.z, x, z);
-				if (d < bestD || (d == bestD && kv.Key < best))
+				if (all)
 				{
-					bestD = d;
-					best = kv.Key;
-				}
-			}
-			if (best == 0UL)
-			{
-				return 0UL;
-			}
-			if ((mine > reach && bestD < reach) || (mine > close && bestD < mine * 0.5))
-			{
-				return best;
-			}
-			return 0UL;
-		}
-
-		/// <summary>Whether a place is within <paramref name="reach"/> of any player heard from lately but this machine's (the host's catching up asks).</summary>
-		internal bool OthersNear(double x, double z, double reach, double now)
-		{
-			foreach (KeyValuePair<ulong, (double x, double z, double at)> kv in players)
-			{
-				if (kv.Key != link.Local && now - kv.Value.at <= PlayerStale && Dist(kv.Value.x, kv.Value.z, x, z) <= reach)
-				{
-					return true;
+					for (long s = at; s < now; s++)
+					{
+						Send(d => link.ToOne(from, d), sent[s]);
+						BundlesResent++;
+					}
+					return;
 				}
 			}
-			return false;
-		}
-
-		/// <summary>How many players' places are known (this machine's among them).</summary>
-		internal int PlayersKnown => players.Count;
-
-		private static double Dist(double ax, double az, double bx, double bz)
-		{
-			double dx = ax - bx, dz = az - bz;
-			return Math.Sqrt(dx * dx + dz * dz);
-		}
-
-		// ---- the clock ----------------------------------------------------------------------------------------------------
-
-		/// <summary>
-		/// The room's sim time for this machine's own <paramref name="local"/> (the host's clock: the host's own, everyone else's moved by
-		/// what they learnt from the host's states).
-		/// </summary>
-		internal double ClockOf(double local) => link.IsHost ? local : local + offset;
-
-		/// <summary>What this machine adds to its own sim time to have the host's (0 on the host).</summary>
-		internal double Offset => link.IsHost ? 0.0 : offset;
-
-		internal bool ClockKnown => link.IsHost || offsetKnown;
-
-		/// <summary>The host's sim time <paramref name="hostW"/> as it sent it, read when this machine's was <paramref name="localW"/>, at real time <paramref name="now"/>.</summary>
-		private void ClockSample(double hostW, double localW, double now)
-		{
-			// A sample is behind by however long it took to come: the largest of the last few seconds' is the least delayed.
-			clockSamples.Add((hostW - localW, now));
-			clockSamples.RemoveAll(s => now - s.at > 8.0);
-			double best = double.MinValue;
-			foreach ((double o, double _) in clockSamples)
-			{
-				best = Math.Max(best, o);
-			}
-			offsetTarget = best;
-			if (!offsetKnown || Math.Abs(offsetTarget - offset) > 5.0)
-			{
-				// The first reading, or far off (a long stall): taken at once.
-				offset = offsetTarget;
-				offsetKnown = true;
-			}
-		}
-
-		/// <summary>Each frame: the offset eased toward the latest reading (at most 0.2 s a second, so drawn cars never jump), and claims that waited too long given up.</summary>
-		internal void Tick(double now, double dt)
-		{
-			if (offsetKnown)
-			{
-				double most = 0.2 * dt;
-				offset += Math.Max(-most, Math.Min(most, offsetTarget - offset));
-			}
-			scratch.Clear();
-			foreach (KeyValuePair<int, double> kv in claims)
-			{
-				if (now - kv.Value > ClaimWait)
-				{
-					scratch.Add(kv.Key);
-				}
-			}
-			foreach (int car in scratch)
-			{
-				claims.Remove(car);
-				GaveUp++;
-			}
-		}
-
-		// ---- this machine's own -------------------------------------------------------------------------------------------
-
-		/// <summary>
-		/// Asks for car <paramref name="car"/> (nobody drives it). On the host it is settled at once (<see cref="DriverChanged"/> is called
-		/// before this returns); elsewhere it waits for the host. False if it is driven, or this machine already waits on it.
-		/// </summary>
-		internal bool Claim(int car, double now)
-		{
-			if (DriverOf(car) != 0UL || claims.ContainsKey(car) || handing.Contains(car) || (cars.TryGetValue(car, out Car c) && c.Op.Kind == OpKind.Retire))
-			{
-				return false;
-			}
-			Claimed++;
-			int gen = GenOf(car);
-			if (link.IsHost)
-			{
-				Settle(car, gen, link.Local, default, false);
-				return true;
-			}
-			claims[car] = now;
-			link.ToHost(Write(Msg.Claim, car, gen, 0UL, default));
-			return true;
-		}
-
-		/// <summary>
-		/// This machine gives back car <paramref name="car"/>, which it drives, to its timetable with entry <paramref name="op"/>. Applied here
-		/// at once (<see cref="LedgerChanged"/>, <see cref="DriverChanged"/>), then settled by the host for everybody.
-		/// </summary>
-		internal void Release(int car, Op op)
-		{
-			if (!Drives(car))
-			{
-				return;
-			}
-			int gen = GenOf(car);
-			if (link.IsHost)
-			{
-				Settle(car, gen, 0UL, op, true);
-				return;
-			}
-			// Provisional: no longer driven here, and its entry as this machine has it (the host's comes back the same).
-			Car c = cars[car];
-			c.Driver = 0UL;
-			c.Gen = gen + 1;
-			if (op.Kind != OpKind.None)
-			{
-				c.Op = op;
-			}
-			cars[car] = c;
-			if (op.Kind != OpKind.None)
-			{
-				LedgerChanged?.Invoke(car, op);
-			}
-			DriverChanged?.Invoke(car, 0UL, link.Local);
-			link.ToHost(Write(Msg.Release, car, gen, 0UL, op));
-		}
-
-		/// <summary>
-		/// This machine hands car <paramref name="car"/>, which it drives, to player <paramref name="to"/> (nearer to it). Here it stops being
-		/// driven at once (a stand-in until the host's grant to the other comes; <see cref="DriverChanged"/> with driver 0 until then).
-		/// </summary>
-		internal void Hand(int car, ulong to)
-		{
-			if (!Drives(car) || to == 0UL || to == link.Local)
-			{
-				return;
-			}
-			HandedOut++;
-			int gen = GenOf(car);
-			if (link.IsHost)
-			{
-				Settle(car, gen, to, default, false);
-				return;
-			}
-			Car c = cars[car];
-			c.Driver = 0UL;
-			cars[car] = c;
-			handing.Add(car);
-			DriverChanged?.Invoke(car, 0UL, link.Local);
-			// The gen stays: the host's grant to the other is gen + 1, and no claim can be made meanwhile (this machine knows the gen it sent).
-			link.ToHost(Write(Msg.Hand, car, gen, to, default));
-		}
-
-		/// <summary>A hit on a stand-in here: sent to the car's driver (or taken here, if this machine drives it).</summary>
-		internal void Damage(int car, float amount)
-		{
-			ulong d = DriverOf(car);
-			if (d == 0UL)
-			{
-				return;
-			}
-			if (d == link.Local)
-			{
-				Damaged?.Invoke(car, amount);
-				return;
-			}
-			using (MemoryStream m = new MemoryStream(24))
+			byte[] state = TrafficState.Save(live);
+			using (MemoryStream m = new MemoryStream(state.Length + 16))
 			using (BinaryWriter w = new BinaryWriter(m))
 			{
-				Head(w, Msg.Damage);
-				w.Write(car);
-				w.Write(GenOf(car));
-				w.Write(amount);
-				link.ToOne(d, m.ToArray());
+				Head(w, Msg.State);
+				w.Write(now);
+				w.Write(state.Length);
+				w.Write(state);
+				w.Flush();
+				Send(d => link.ToOne(from, d), m.ToArray());
 			}
+			StatesSent++;
 		}
 
-		/// <summary>
-		/// A change to the ledger made here for a car nobody drives (one held back in its space; on the host, cars caught up): applied here at
-		/// once, then settled by the host for everybody.
-		/// </summary>
-		internal void Ledger(List<(int car, Op op)> ops)
+		/// <summary>The host: machine <paramref name="from"/>'s inputs, merged with any come since the last bundle (the changes in order, the latest place and readings).</summary>
+		private void InputsFrom(ulong from, TrafficLive.Inputs i)
 		{
-			if (ops.Count == 0)
+			if (gone.Contains(from))
 			{
 				return;
 			}
-			if (link.IsHost)
+			if (!order.Contains(from))
 			{
-				LedgerFrom(link.Local, ops);
+				order.Add(from);
+			}
+			i.From = from;
+			if (!came.TryGetValue(from, out TrafficLive.Inputs had))
+			{
+				came[from] = i;
 				return;
 			}
-			foreach ((int car, Op op) in ops)
+			had.HasPlayer = i.HasPlayer;
+			had.PX = i.PX;
+			had.PZ = i.PZ;
+			had.HasBody = i.HasBody;
+			had.Body = i.Body;
+			had.Others.Clear();
+			had.Others.AddRange(i.Others);
+			had.Changes.AddRange(i.Changes);
+			foreach (TrafficLive.CarRead r in i.Reads)
 			{
-				if (DriverOf(car) == 0UL)
+				int k = had.Reads.FindIndex(x => x.Car == r.Car);
+				if (k >= 0)
 				{
-					// Provisional (the host's comes back): applied here now so the car is drawn as it should be.
-					LedgerChanged?.Invoke(car, op);
-				}
-			}
-			for (int i = 0; i < ops.Count; i += 100)
-			{
-				link.ToHost(WriteOps(Msg.Ledger, ops, i, Math.Min(ops.Count, i + 100)));
-			}
-		}
-
-		/// <summary>Asks the host for every car's driver and entry so far (a machine that is not the host, once its traffic is ready).</summary>
-		internal void Hello()
-		{
-			if (!link.IsHost)
-			{
-				using (MemoryStream m = new MemoryStream(8))
-				using (BinaryWriter w = new BinaryWriter(m))
-				{
-					Head(w, Msg.Hello);
-					link.ToHost(m.ToArray());
-				}
-			}
-		}
-
-		// ---- the host's settling --------------------------------------------------------------------------------------------
-
-		/// <summary>
-		/// The host settles a change of car <paramref name="car"/>'s driver (from generation <paramref name="gen"/>, which must still be its
-		/// present one) to <paramref name="driver"/>, with entry <paramref name="op"/> when it goes back to its timetable, and tells everybody.
-		/// </summary>
-		private bool Settle(int car, int gen, ulong driver, Op op, bool release)
-		{
-			cars.TryGetValue(car, out Car c);
-			if (c.Gen != gen || c.Op.Kind == OpKind.Retire && !release)
-			{
-				return false;
-			}
-			ulong was = c.Driver;
-			c.Driver = driver;
-			c.Gen = gen + 1;
-			if (op.Kind != OpKind.None)
-			{
-				c.Op = op;
-			}
-			cars[car] = c;
-			link.ToAll(Write(release ? Msg.Released : Msg.Grant, car, c.Gen, driver, op), true);
-			if (op.Kind != OpKind.None)
-			{
-				LedgerChanged?.Invoke(car, op);
-			}
-			Changed(car, driver, was);
-			return true;
-		}
-
-		/// <summary>A car's drive changed (a new generation): the game is told whatever it was (its handler only looks at the new driver).</summary>
-		private void Changed(int car, ulong driver, ulong was)
-		{
-			claims.Remove(car);
-			handing.Remove(car);
-			if (driver == link.Local && driver != was)
-			{
-				Granted++;
-				if (was != 0UL)
-				{
-					HandedIn++;
-				}
-			}
-			DriverChanged?.Invoke(car, driver, was);
-		}
-
-		/// <summary>
-		/// The host takes ledger changes from player <paramref name="from"/> and tells everybody; one it can't take (the car is driven, or
-		/// retired) is answered to the sender alone with the car's entry as the host has it, so the sender's provisional one is put right.
-		/// </summary>
-		private void LedgerFrom(ulong from, List<(int car, Op op)> ops)
-		{
-			List<(int, Op)> done = new List<(int, Op)>();
-			List<(int, Op)> refused = new List<(int, Op)>();
-			foreach ((int car, Op op) in ops)
-			{
-				if (SetLedger(car, op))
-				{
-					done.Add((car, op));
-				}
-				else if (from != link.Local)
-				{
-					cars.TryGetValue(car, out Car c);
-					refused.Add((car, c.Op.Kind == OpKind.None ? new Op { Kind = OpKind.OnTime, Leg = -1 } : c.Op));
-				}
-			}
-			SendLedgerSet(done, 0UL);
-			SendLedgerSet(refused, from);
-		}
-
-		/// <summary>The host takes a ledger change for a car nobody drives (a driven car's entry is its driver's to give, on release).</summary>
-		private bool SetLedger(int car, Op op)
-		{
-			cars.TryGetValue(car, out Car c);
-			if (c.Driver != 0UL || c.Op.Kind == OpKind.Retire)
-			{
-				return false;
-			}
-			c.Op = op;
-			cars[car] = c;
-			LedgerChanged?.Invoke(car, op);
-			return true;
-		}
-
-		private void SendLedgerSet(List<(int car, Op op)> done, ulong to)
-		{
-			for (int i = 0; i < done.Count; i += 100)
-			{
-				byte[] data = WriteOps(Msg.LedgerSet, done, i, Math.Min(done.Count, i + 100));
-				if (to == 0UL)
-				{
-					link.ToAll(data, true);
+					had.Reads[k] = r;
 				}
 				else
 				{
-					link.ToOne(to, data);
+					had.Reads.Add(r);
 				}
 			}
 		}
 
-		// ---- messages ---------------------------------------------------------------------------------------------------
+		// ---- another machine -------------------------------------------------------------------------------------------------
 
-		/// <summary>A traffic message from another machine. <paramref name="now"/> is this machine's real clock, <paramref name="localW"/> its own sim time.</summary>
-		internal void Receive(ulong from, byte[] data, double now, double localW)
+		/// <summary>
+		/// Another machine's bundle for step <paramref name="step"/>, if the host's has come; null (the traffic waits) if not, or if the state
+		/// before it differs from the host's (out of step: the host's whole state asked for).
+		/// </summary>
+		private TrafficLive.Bundle Next(long step)
 		{
-			if (data == null || data.Length < 7 || data[0] != Tag || data[1] != Version || BitConverter.ToInt32(data, 3) != Seed)
+			if (awaitingState || !bundles.TryGetValue(step, out var got))
+			{
+				return null;
+			}
+			if (got.hasHash && live.Hash() != got.hash)
+			{
+				OutOfStep++;
+				awaitingState = true;
+				Send(link.ToHost, Hello(-1));
+				return null;
+			}
+			bundles.Remove(step);
+			Bundles++;
+			return got.b;
+		}
+
+		// ---- messages --------------------------------------------------------------------------------------------------------
+
+		/// <summary>A traffic message from another machine (or from the host to itself, alone in a room never).</summary>
+		internal void Receive(ulong from, byte[] data)
+		{
+			if (data == null || data.Length < 3 || data[0] != Tag || data[1] != Version)
 			{
 				return;
 			}
-			Msg type = (Msg)data[2];
 			try
 			{
-				using (MemoryStream m = new MemoryStream(data, 7, data.Length - 7))
+				if ((Msg)data[2] == Msg.Piece)
+				{
+					data = Piece(from, data);
+					if (data == null)
+					{
+						return;
+					}
+				}
+				using (MemoryStream m = new MemoryStream(data, 3, data.Length - 3))
 				using (BinaryReader r = new BinaryReader(m))
 				{
-					switch (type)
+					switch ((Msg)data[2])
 					{
-						case Msg.States:
-							ReadStates(from, r, now, localW);
+						case Msg.Inputs:
+							if (link.IsHost)
+							{
+								r.ReadInt64();
+								InputsFrom(from, ReadInputs(r));
+							}
 							return;
 						case Msg.Hello:
 							if (link.IsHost)
 							{
-								SendSnapshot(from);
+								HelloFrom(from, r.ReadInt64());
 							}
 							return;
+						case Msg.States:
+							ReadStates(from, r);
+							return;
 						case Msg.Damage:
+						{
+							int car = r.ReadInt32();
+							float amount = r.ReadSingle();
+							if (car >= 0 && amount > 0f && amount < 1e6f)
 							{
-								int car = r.ReadInt32(), gen = r.ReadInt32();
-								float amount = r.ReadSingle();
-								if (Drives(car) && GenOf(car) == gen && amount > 0f && amount < 1e6f)
-								{
-									Damaged?.Invoke(car, amount);
-								}
-								return;
+								Damaged?.Invoke(car, amount);
 							}
-						case Msg.Ledger:
-						case Msg.LedgerSet:
+							return;
+						}
+						case Msg.Bundle:
+							if (!link.IsHost)
 							{
-								List<(int car, Op op)> ops = ReadOps(r);
-								if (type == Msg.Ledger)
+								ReadBundle(data, out TrafficLive.Bundle b, out bool hasHash, out ulong hash);
+								if (live == null || b.Step >= live.Steps)
 								{
-									if (link.IsHost)
+									bundles[b.Step] = (b, hasHash, hash);
+								}
+								readsDue = true;
+							}
+							return;
+						case Msg.State:
+							if (!link.IsHost)
+							{
+								long at = r.ReadInt64();
+								byte[] state = r.ReadBytes(r.ReadInt32());
+								awaitingState = true;
+								if (live != null)
+								{
+									live.Source = null;
+								}
+								live = null;
+								List<long> old = new List<long>();
+								foreach (long s in bundles.Keys)
+								{
+									if (s < at)
 									{
-										LedgerFrom(from, ops);
+										old.Add(s);
 									}
-									return;
 								}
-								if (link.IsHost)
+								foreach (long s in old)
 								{
-									return;
+									bundles.Remove(s);
 								}
-								foreach ((int car, Op op) in ops)
-								{
-									cars.TryGetValue(car, out Car c);
-									c.Op = op;
-									cars[car] = c;
-									LedgerChanged?.Invoke(car, op);
-								}
-								return;
+								StateCame?.Invoke(at, state);
 							}
-						case Msg.Snapshot:
-							{
-								if (link.IsHost)
-								{
-									return;
-								}
-								int n = r.ReadInt32();
-								for (int i = 0; i < n; i++)
-								{
-									int car = r.ReadInt32();
-									Car c = new Car { Gen = r.ReadInt32(), Driver = r.ReadUInt64(), Op = ReadOp(r) };
-									Apply(car, c, true);
-								}
-								return;
-							}
-						default:
-							{
-								int car = r.ReadInt32(), gen = r.ReadInt32();
-								ulong driver = r.ReadUInt64();
-								Op op = ReadOp(r);
-								if (car < 0)
-								{
-									return;
-								}
-								switch (type)
-								{
-									case Msg.Claim:
-										if (link.IsHost && DriverOf(car) == 0UL && !gone.Contains(from))
-										{
-											Settle(car, gen, from, default, false);
-										}
-										return;
-									case Msg.Release:
-										if (link.IsHost && DriverOf(car) == from)
-										{
-											Settle(car, gen, 0UL, op, true);
-										}
-										return;
-									case Msg.Hand:
-										if (link.IsHost && DriverOf(car) == from && driver != from && players.ContainsKey(driver) && !gone.Contains(driver))
-										{
-											Settle(car, gen, driver, default, false);
-										}
-										else if (link.IsHost && DriverOf(car) == from)
-										{
-											// The other player is gone: back to its timetable from its last state.
-											Settle(car, gen, 0UL, LastOp != null ? LastOp(car) : default, true);
-										}
-										return;
-									case Msg.Grant:
-									case Msg.Released:
-										if (!link.IsHost)
-										{
-											Apply(car, new Car { Gen = gen, Driver = driver, Op = op }, op.Kind != OpKind.None);
-										}
-										return;
-								}
-								return;
-							}
+							return;
 					}
 				}
 			}
-			catch (EndOfStreamException)
+			catch (Exception e) when (e is EndOfStreamException || e is InvalidDataException || e is ArgumentException)
 			{
-				// A short message: dropped.
+				// A broken message: dropped (a version mismatch never reaches here, the room checks it).
 			}
 		}
 
-		/// <summary>The host's word on a car (a grant, a release, a snapshot's entry), applied here if it is newer than what this machine has.</summary>
-		private void Apply(int car, Car got, bool withOp)
+		/// <summary>Sends <paramref name="data"/> one way, in pieces if it is too big for one message.</summary>
+		private void Send(Action<byte[]> how, byte[] data)
 		{
-			cars.TryGetValue(car, out Car c);
-			if (got.Gen < c.Gen)
+			if (data.Length <= MostReliable)
 			{
+				how(data);
 				return;
 			}
-			ulong was = c.Driver;
-			if (got.Gen == c.Gen && got.Driver == c.Driver && (!withOp || got.Op.Same(c.Op)))
+			const int Head = 3 + 4 + 2 + 2;
+			int each = MostReliable - Head;
+			int count = (data.Length + each - 1) / each;
+			int id = nextPieceId++;
+			for (int k = 0; k < count; k++)
 			{
-				// Had it (this machine's own release, as the host settled it).
-				return;
+				int from = k * each, n = Math.Min(each, data.Length - from);
+				byte[] p = new byte[Head + n];
+				p[0] = Tag;
+				p[1] = Version;
+				p[2] = (byte)Msg.Piece;
+				BitConverter.GetBytes(id).CopyTo(p, 3);
+				BitConverter.GetBytes((ushort)k).CopyTo(p, 7);
+				BitConverter.GetBytes((ushort)count).CopyTo(p, 9);
+				Array.Copy(data, from, p, Head, n);
+				how(p);
+				PiecesSent++;
 			}
-			c.Gen = got.Gen;
-			c.Driver = got.Driver;
-			if (withOp)
-			{
-				bool changed = !got.Op.Same(c.Op);
-				c.Op = got.Op;
-				cars[car] = c;
-				if (changed && got.Op.Kind != OpKind.None)
-				{
-					LedgerChanged?.Invoke(car, got.Op);
-				}
-			}
-			cars[car] = c;
-			Changed(car, got.Driver, was);
 		}
 
-		/// <summary>Cars this machine handed away and waits to hear settled (not claimed again meanwhile).</summary>
-		private readonly HashSet<int> handing = new HashSet<int>();
-
-		private void SendSnapshot(ulong to)
+		/// <summary>A piece put with the others of its message; the whole message once every piece has come.</summary>
+		private byte[] Piece(ulong from, byte[] p)
 		{
-			List<KeyValuePair<int, Car>> all = new List<KeyValuePair<int, Car>>(cars);
-			all.Sort((a, b) => a.Key.CompareTo(b.Key));
-			const int Each = 90;
-			for (int i = 0; i < all.Count; i += Each)
+			if (p.Length < 11)
 			{
-				int end = Math.Min(all.Count, i + Each);
-				using (MemoryStream m = new MemoryStream(64 + (end - i) * 40))
-				using (BinaryWriter w = new BinaryWriter(m))
-				{
-					Head(w, Msg.Snapshot);
-					w.Write(end - i);
-					for (int k = i; k < end; k++)
-					{
-						w.Write(all[k].Key);
-						w.Write(all[k].Value.Gen);
-						w.Write(all[k].Value.Driver);
-						WriteOp(w, all[k].Value.Op);
-					}
-					link.ToOne(to, m.ToArray());
-				}
+				return null;
 			}
+			int id = BitConverter.ToInt32(p, 3);
+			int k = BitConverter.ToUInt16(p, 7), count = BitConverter.ToUInt16(p, 9);
+			if (count == 0 || k >= count)
+			{
+				return null;
+			}
+			if (!pieces.TryGetValue((from, id), out byte[][] got) || got.Length != count)
+			{
+				got = new byte[count][];
+				pieces[(from, id)] = got;
+			}
+			byte[] part = new byte[p.Length - 11];
+			Array.Copy(p, 11, part, 0, part.Length);
+			got[k] = part;
+			int total = 0;
+			foreach (byte[] g in got)
+			{
+				if (g == null)
+				{
+					return null;
+				}
+				total += g.Length;
+			}
+			pieces.Remove((from, id));
+			byte[] whole = new byte[total];
+			int at = 0;
+			foreach (byte[] g in got)
+			{
+				Array.Copy(g, 0, whole, at, g.Length);
+				at += g.Length;
+			}
+			return whole.Length >= 3 && whole[0] == Tag && whole[1] == Version && (Msg)whole[2] != Msg.Piece ? whole : null;
 		}
 
-		private void Head(BinaryWriter w, Msg type)
+		private static void Head(BinaryWriter w, Msg type)
 		{
 			w.Write(Tag);
 			w.Write(Version);
 			w.Write((byte)type);
-			w.Write(Seed);
 		}
 
-		private byte[] Write(Msg type, int car, int gen, ulong driver, Op op)
+		private static byte[] Hello(long at)
 		{
-			using (MemoryStream m = new MemoryStream(56))
+			using (MemoryStream m = new MemoryStream(16))
 			using (BinaryWriter w = new BinaryWriter(m))
 			{
-				Head(w, type);
-				w.Write(car);
-				w.Write(gen);
-				w.Write(driver);
-				WriteOp(w, op);
+				Head(w, Msg.Hello);
+				w.Write(at);
+				w.Flush();
 				return m.ToArray();
 			}
 		}
 
-		private byte[] WriteOps(Msg type, List<(int car, Op op)> ops, int from, int to)
+		private static byte[] WriteBundle(TrafficLive.Bundle b, bool hasHash, ulong hash)
 		{
-			using (MemoryStream m = new MemoryStream(16 + (to - from) * 30))
+			using (MemoryStream m = new MemoryStream(256))
 			using (BinaryWriter w = new BinaryWriter(m))
 			{
-				Head(w, type);
-				w.Write(to - from);
-				for (int i = from; i < to; i++)
+				Head(w, Msg.Bundle);
+				w.Write(b.Step);
+				w.Write(hasHash);
+				w.Write(hash);
+				w.Write((ushort)b.Machines.Count);
+				foreach (TrafficLive.Inputs i in b.Machines)
 				{
-					w.Write(ops[i].car);
-					WriteOp(w, ops[i].op);
+					WriteInputs(w, i);
 				}
+				w.Flush();
 				return m.ToArray();
 			}
 		}
 
-		private static List<(int car, Op op)> ReadOps(BinaryReader r)
+		private static void ReadBundle(byte[] data, out TrafficLive.Bundle b, out bool hasHash, out ulong hash)
 		{
-			int n = r.ReadInt32();
-			List<(int, Op)> ops = new List<(int, Op)>();
-			for (int i = 0; i < n && i < 1000; i++)
+			using (MemoryStream m = new MemoryStream(data, 3, data.Length - 3))
+			using (BinaryReader r = new BinaryReader(m))
 			{
-				int car = r.ReadInt32();
-				Op op = ReadOp(r);
-				if (car >= 0)
+				b = new TrafficLive.Bundle { Step = r.ReadInt64() };
+				hasHash = r.ReadBoolean();
+				hash = r.ReadUInt64();
+				int n = r.ReadUInt16();
+				for (int k = 0; k < n; k++)
 				{
-					ops.Add((car, op));
+					b.Machines.Add(ReadInputs(r));
 				}
 			}
-			return ops;
 		}
 
-		private static void WriteOp(BinaryWriter w, Op op)
+		/// <summary>One machine's inputs as bytes and back (trafficsim: their size and what packing loses).</summary>
+		internal static byte[] InputsBytes(TrafficLive.Inputs i)
 		{
-			w.Write((byte)op.Kind);
-			w.Write(op.Leg);
-			w.Write(op.W);
-			w.Write(op.D);
-		}
-
-		private static Op ReadOp(BinaryReader r)
-		{
-			byte kind = r.ReadByte();
-			Op op = new Op { Kind = kind <= (byte)OpKind.OnTime ? (OpKind)kind : OpKind.None, Leg = r.ReadInt32(), W = r.ReadDouble(), D = r.ReadDouble() };
-			if (double.IsNaN(op.W) || double.IsNaN(op.D) || double.IsInfinity(op.W) || double.IsInfinity(op.D) || (op.Kind == OpKind.Late && op.Leg < 0))
+			using (MemoryStream m = new MemoryStream(256))
+			using (BinaryWriter w = new BinaryWriter(m))
 			{
-				op.Kind = OpKind.None;
+				WriteInputs(w, i);
+				w.Flush();
+				return m.ToArray();
 			}
-			return op;
 		}
 
-		// ---- states (unreliable) --------------------------------------------------------------------------------------------
+		internal static TrafficLive.Inputs InputsOf(byte[] data)
+		{
+			using (MemoryStream m = new MemoryStream(data))
+			using (BinaryReader r = new BinaryReader(m))
+			{
+				return ReadInputs(r);
+			}
+		}
 
-		/// <summary>Bytes in one car's state.</summary>
-		private const int StateBytes = 4 + 4 + 4 + 4 * 3 + 2 * 4 + 4 * 3 + 4 + 1 + 1;
-		private const int StatesHead = 7 + 8 + 8 + 4 + 4 + 1;
+		private static void WriteInputs(BinaryWriter w, TrafficLive.Inputs i)
+		{
+			w.Write(i.From);
+			w.Write((byte)((i.HasPlayer ? 1 : 0) | (i.HasBody ? 2 : 0)));
+			if (i.HasPlayer)
+			{
+				w.Write((float)i.PX);
+				w.Write((float)i.PZ);
+			}
+			if (i.HasBody)
+			{
+				WriteBody(w, i.Body);
+			}
+			w.Write((ushort)i.Others.Count);
+			foreach (Micro.Body o in i.Others)
+			{
+				WriteBody(w, o);
+			}
+			w.Write((ushort)i.Changes.Count);
+			foreach (TrafficLive.Change c in i.Changes)
+			{
+				w.Write((byte)c.What);
+				w.Write(c.Car);
+				w.Write(c.Flag);
+				switch (c.What)
+				{
+					case TrafficLive.Input.Take:
+						WriteReading(w, c.Reading);
+						break;
+					case TrafficLive.Input.Give:
+						w.Write((float)c.X);
+						w.Write((float)c.Z);
+						break;
+					case TrafficLive.Input.Freeze:
+						w.Write(c.At);
+						break;
+					case TrafficLive.Input.WindBack:
+					case TrafficLive.Input.Skip:
+						w.Write(c.Seconds);
+						break;
+					case TrafficLive.Input.Left:
+					case TrafficLive.Input.Hand:
+						w.Write(c.Who);
+						break;
+				}
+			}
+			w.Write((ushort)i.Reads.Count);
+			if (i.Reads.Count > 0)
+			{
+				double at0 = i.Reads[0].R.At;
+				w.Write(at0);
+				foreach (TrafficLive.CarRead r in i.Reads)
+				{
+					WritePacked(w, r.Car, r.R, i.HasPlayer, i.PX, i.PZ, at0);
+				}
+			}
+		}
+
+		private static TrafficLive.Inputs ReadInputs(BinaryReader r)
+		{
+			TrafficLive.Inputs i = new TrafficLive.Inputs { From = r.ReadUInt64() };
+			byte flags = r.ReadByte();
+			i.HasPlayer = (flags & 1) != 0;
+			i.HasBody = (flags & 2) != 0;
+			if (i.HasPlayer)
+			{
+				i.PX = r.ReadSingle();
+				i.PZ = r.ReadSingle();
+			}
+			if (i.HasBody)
+			{
+				i.Body = ReadBody(r);
+			}
+			int n = r.ReadUInt16();
+			for (int k = 0; k < n; k++)
+			{
+				i.Others.Add(ReadBody(r));
+			}
+			n = r.ReadUInt16();
+			for (int k = 0; k < n; k++)
+			{
+				byte what = r.ReadByte();
+				if (what > (byte)TrafficLive.Input.Hand)
+				{
+					throw new InvalidDataException("TrafficRoom: an unknown change");
+				}
+				TrafficLive.Change c = new TrafficLive.Change { What = (TrafficLive.Input)what, Car = r.ReadInt32(), Flag = r.ReadBoolean(), At = double.NaN };
+				switch (c.What)
+				{
+					case TrafficLive.Input.Take:
+						c.Reading = ReadReading(r);
+						break;
+					case TrafficLive.Input.Give:
+						c.X = r.ReadSingle();
+						c.Z = r.ReadSingle();
+						break;
+					case TrafficLive.Input.Freeze:
+						c.At = r.ReadDouble();
+						break;
+					case TrafficLive.Input.WindBack:
+					case TrafficLive.Input.Skip:
+						c.Seconds = r.ReadDouble();
+						break;
+					case TrafficLive.Input.Left:
+					case TrafficLive.Input.Hand:
+						c.Who = r.ReadUInt64();
+						break;
+				}
+				i.Changes.Add(c);
+			}
+			n = r.ReadUInt16();
+			if (n > 0)
+			{
+				double at0 = r.ReadDouble();
+				for (int k = 0; k < n; k++)
+				{
+					i.Reads.Add(ReadPacked(r, i.HasPlayer, i.PX, i.PZ, at0));
+				}
+			}
+			return i;
+		}
+
+		private static void WriteBody(BinaryWriter w, Micro.Body b)
+		{
+			w.Write((float)b.X);
+			w.Write((float)b.Z);
+			w.Write((float)b.Hx);
+			w.Write((float)b.Hz);
+			w.Write((float)b.Vx);
+			w.Write((float)b.Vz);
+			w.Write((float)b.HalfLong);
+			w.Write((float)b.HalfWide);
+		}
+
+		private static Micro.Body ReadBody(BinaryReader r)
+		{
+			return new Micro.Body { X = r.ReadSingle(), Z = r.ReadSingle(), Hx = r.ReadSingle(), Hz = r.ReadSingle(), Vx = r.ReadSingle(), Vz = r.ReadSingle(), HalfLong = r.ReadSingle(), HalfWide = r.ReadSingle() };
+		}
+
+		private static void WriteReading(BinaryWriter w, Micro.Reading g)
+		{
+			w.Write((float)g.X);
+			w.Write((float)g.Z);
+			w.Write((float)g.Hx);
+			w.Write((float)g.Hz);
+			w.Write((float)g.Vx);
+			w.Write((float)g.Vz);
+			w.Write(g.At);
+			w.Write(g.Upright);
+		}
+
+		private static Micro.Reading ReadReading(BinaryReader r)
+		{
+			return new Micro.Reading { X = r.ReadSingle(), Z = r.ReadSingle(), Hx = r.ReadSingle(), Hz = r.ReadSingle(), Vx = r.ReadSingle(), Vz = r.ReadSingle(), At = r.ReadDouble(), Upright = r.ReadBoolean() };
+		}
+
+		/// <summary>A packed reading's place: to this of a unit from its machine's player (in a short, so within 512 units of it; else as floats).</summary>
+		private const double PlaceStep = 1.0 / 64.0;
+		/// <summary>Its velocity to this of a unit a second (in a short: up to 327 units a second) and its heading's parts to this.</summary>
+		private const double SpeedStep = 0.01, HeadStep = 1.0 / 32767.0;
+		private const byte PackedUpright = 1, PackedFar = 2;
+
+		/// <summary>
+		/// A physics car's reading in about 17 bytes instead of 37 (the readings are most of what a machine sends the host): the car as a
+		/// varint, its place as offsets from the machine's player, its heading and velocity in shorts, its time from the message's first.
+		/// Lossy, but every machine applies the bundle as read back from the bytes (the host too), so all apply the same numbers.
+		/// </summary>
+		private static void WritePacked(BinaryWriter w, int car, Micro.Reading g, bool hasPlayer, double px, double pz, double at0)
+		{
+			WriteVar(w, car);
+			double ox = hasPlayer ? Math.Round(((float)g.X - (float)px) / PlaceStep) : double.NaN, oz = hasPlayer ? Math.Round(((float)g.Z - (float)pz) / PlaceStep) : double.NaN;
+			bool far = !(Math.Abs(ox) <= short.MaxValue && Math.Abs(oz) <= short.MaxValue);
+			w.Write((byte)((g.Upright ? PackedUpright : 0) | (far ? PackedFar : 0)));
+			if (far)
+			{
+				w.Write((float)g.X);
+				w.Write((float)g.Z);
+			}
+			else
+			{
+				w.Write((short)ox);
+				w.Write((short)oz);
+			}
+			w.Write(Short(g.Hx / HeadStep));
+			w.Write(Short(g.Hz / HeadStep));
+			w.Write(Short(g.Vx / SpeedStep));
+			w.Write(Short(g.Vz / SpeedStep));
+			w.Write((float)(g.At - at0));
+		}
+
+		private static TrafficLive.CarRead ReadPacked(BinaryReader r, bool hasPlayer, double px, double pz, double at0)
+		{
+			int car = ReadVar(r);
+			byte f = r.ReadByte();
+			Micro.Reading g = new Micro.Reading { Upright = (f & PackedUpright) != 0 };
+			if ((f & PackedFar) != 0)
+			{
+				g.X = r.ReadSingle();
+				g.Z = r.ReadSingle();
+			}
+			else
+			{
+				// Written from the player's place as a float (as the bundle carries it), so the host's and the others' sums agree.
+				g.X = (float)px + r.ReadInt16() * PlaceStep;
+				g.Z = (float)pz + r.ReadInt16() * PlaceStep;
+			}
+			g.Hx = r.ReadInt16() * HeadStep;
+			g.Hz = r.ReadInt16() * HeadStep;
+			g.Vx = r.ReadInt16() * SpeedStep;
+			g.Vz = r.ReadInt16() * SpeedStep;
+			g.At = at0 + r.ReadSingle();
+			return new TrafficLive.CarRead { Car = car, R = g };
+		}
+
+		private static short Short(double v)
+		{
+			v = Math.Round(v);
+			return (short)(v > short.MaxValue ? short.MaxValue : v < short.MinValue ? short.MinValue : v);
+		}
+
+		private static void WriteVar(BinaryWriter w, int v)
+		{
+			uint u = (uint)v;
+			while (u >= 0x80)
+			{
+				w.Write((byte)(u | 0x80));
+				u >>= 7;
+			}
+			w.Write((byte)u);
+		}
+
+		private static int ReadVar(BinaryReader r)
+		{
+			uint u = 0;
+			for (int shift = 0; shift < 35; shift += 7)
+			{
+				byte b = r.ReadByte();
+				u |= (uint)(b & 0x7F) << shift;
+				if ((b & 0x80) == 0)
+				{
+					return (int)u;
+				}
+			}
+			throw new InvalidDataException("TrafficRoom: a bad number");
+		}
+
+		// ---- the bodies' states (unreliable): stand-ins ----------------------------------------------------------------------
+
+		/// <summary>
+		/// A body's state as the machine with it sends it (the car it drives, holds or has lying loose): world coordinates, its scene height,
+		/// its turn, velocity, health, flags, and that machine's real clock when sent. What a stand-in on another machine is drawn from, so a
+		/// car knocked about, on its side or burning looks so everywhere (the simulation has only its middle, its way and its speed).
+		/// </summary>
+		internal struct State
+		{
+			public int Car;
+			public float X, Y, Z, Qx, Qy, Qz, Qw, Vx, Vy, Vz, Health;
+			public byte Flags;
+			/// <summary>The sender's real clock when it was sent (for the playback; each machine's own clock, not shared).</summary>
+			public double Stamp;
+
+			internal bool Alive => (Flags & FlagAlive) != 0;
+			internal bool Hurt => (Flags & FlagHurt) != 0;
+			/// <summary>No driver (out of its day, or held still by the contact physics): on its brakes, its engine off, a wall more than a mover.</summary>
+			internal bool Loose => (Flags & FlagLoose) != 0;
+			/// <summary>Its lamps dark (a parked car).</summary>
+			internal bool Dark => (Flags & FlagDark) != 0;
+		}
+
+		internal const byte FlagAlive = 1, FlagHurt = 2, FlagLoose = 4, FlagDark = 8;
+
+		/// <summary>Bytes in one car's state, and in a states message's head.</summary>
+		private const int StateBytes = 4 + 4 * 3 + 2 * 4 + 4 * 3 + 1 + 1;
+		private const int StatesHead = 3 + 8 + 1;
 
 		/// <summary>The most car states in one message.</summary>
 		internal const int StatesEach = (MostUnreliable - StatesHead) / StateBytes;
 
 		/// <summary>
-		/// This machine's states message(s): its clocks (real <paramref name="now"/>, sim <paramref name="localW"/>), its player's place and its
-		/// physics cars' states, at most <see cref="StatesEach"/> a message (always one, so the others hear where this player is).
+		/// This machine's bodies' states (<paramref name="states"/>), stamped with its real clock <paramref name="now"/>, in as many messages as
+		/// they take (none for none).
 		/// </summary>
-		internal List<byte[]> WriteStates(double now, double localW, double px, double pz, List<State> states)
+		internal static List<byte[]> WriteStates(double now, List<State> states)
 		{
 			List<byte[]> list = new List<byte[]>();
-			int i = 0;
-			do
+			for (int i = 0; i < states.Count; i += StatesEach)
 			{
 				int end = Math.Min(states.Count, i + StatesEach);
 				using (MemoryStream m = new MemoryStream(StatesHead + (end - i) * StateBytes))
@@ -932,16 +949,11 @@ namespace HalfGripOpenWorld
 				{
 					Head(w, Msg.States);
 					w.Write(now);
-					w.Write(ClockOf(localW));
-					w.Write((float)px);
-					w.Write((float)pz);
 					w.Write((byte)(end - i));
 					for (int k = i; k < end; k++)
 					{
 						State s = states[k];
 						w.Write(s.Car);
-						w.Write(s.Gen);
-						w.Write(s.Leg);
 						w.Write(s.X);
 						w.Write(s.Y);
 						w.Write(s.Z);
@@ -952,48 +964,61 @@ namespace HalfGripOpenWorld
 						w.Write(s.Vx);
 						w.Write(s.Vy);
 						w.Write(s.Vz);
-						w.Write(s.P);
 						w.Write((byte)Math.Max(0, Math.Min(255, (int)Math.Round(s.Health * 2.55f))));
 						w.Write(s.Flags);
 					}
+					w.Flush();
 					list.Add(m.ToArray());
 				}
-				i = end;
 			}
-			while (i < states.Count);
 			return list;
 		}
 
-		/// <summary>Sends <see cref="WriteStates"/>' messages to everybody, unreliably.</summary>
-		internal void SendStates(double now, double localW, double px, double pz, List<State> states)
+		/// <summary>Sends this machine's bodies' states to everybody, unreliably (in a room only: alone nobody draws stand-ins).</summary>
+		internal void SendStates(double now, List<State> states)
 		{
-			foreach (byte[] data in WriteStates(now, localW, px, pz, states))
-			{
-				link.ToAll(data, false);
-			}
-		}
-
-		private void ReadStates(ulong from, BinaryReader r, double now, double localW)
-		{
-			double stamp = r.ReadDouble(), w = r.ReadDouble();
-			float px = r.ReadSingle(), pz = r.ReadSingle();
-			int n = r.ReadByte();
-			if (float.IsNaN(px) || float.IsNaN(pz) || double.IsNaN(stamp) || double.IsNaN(w))
+			if (live == null || states.Count == 0)
 			{
 				return;
 			}
-			players[from] = (px, pz, now);
-			if (!link.IsHost && from == HostId)
+			foreach (byte[] data in WriteStates(now, states))
 			{
-				ClockSample(w, localW, now);
+				link.ToAllFast(data);
+			}
+		}
+
+		/// <summary>A hit on a stand-in here, sent to the machine <paramref name="to"/> with car <paramref name="car"/>'s body.</summary>
+		internal void Damage(ulong to, int car, float amount)
+		{
+			if (to == 0UL || to == link.Local || amount <= 0f)
+			{
+				return;
+			}
+			using (MemoryStream m = new MemoryStream(16))
+			using (BinaryWriter w = new BinaryWriter(m))
+			{
+				Head(w, Msg.Damage);
+				w.Write(car);
+				w.Write(amount);
+				w.Flush();
+				link.ToOne(to, m.ToArray());
+			}
+			HitsSent++;
+		}
+
+		private void ReadStates(ulong from, BinaryReader r)
+		{
+			double stamp = r.ReadDouble();
+			int n = r.ReadByte();
+			if (double.IsNaN(stamp) || double.IsInfinity(stamp) || from == link.Local)
+			{
+				return;
 			}
 			for (int i = 0; i < n; i++)
 			{
 				State s = new State
 				{
 					Car = r.ReadInt32(),
-					Gen = r.ReadInt32(),
-					Leg = r.ReadInt32(),
 					X = r.ReadSingle(),
 					Y = r.ReadSingle(),
 					Z = r.ReadSingle(),
@@ -1004,116 +1029,36 @@ namespace HalfGripOpenWorld
 					Vx = r.ReadSingle(),
 					Vy = r.ReadSingle(),
 					Vz = r.ReadSingle(),
-					P = r.ReadSingle(),
 					Health = r.ReadByte() / 2.55f,
 					Flags = r.ReadByte(),
 					Stamp = stamp,
 				};
-				if (float.IsNaN(s.X + s.Y + s.Z + s.Vx + s.Vy + s.Vz + s.P) || Math.Abs(s.X) > 1e6f || Math.Abs(s.Z) > 1e6f)
+				if (s.Car < 0 || live == null || s.Car >= live.Count || float.IsNaN(s.X + s.Y + s.Z + s.Vx + s.Vy + s.Vz) || Math.Abs(s.X) > 1e6f || Math.Abs(s.Z) > 1e6f || Math.Abs(s.Y) > 1e5f)
 				{
 					continue;
 				}
-				// Only from the car's driver, of its present drive: a state from before a hand-over, or one racing the grant, is dropped.
-				if (DriverOf(s.Car) != from || GenOf(s.Car) != s.Gen)
-				{
-					StatesStale++;
-					continue;
-				}
-				StatesIn++;
-				StateCame?.Invoke(s);
+				BodiesIn++;
+				BodyCame?.Invoke(from, s);
 			}
 		}
 
-		// ---- the network's thread ----------------------------------------------------------------------------------
-
-		/// <summary>Traffic messages and players coming and going, held until the traffic reads them each frame (they may come on the network's own thread).</summary>
-		private static readonly List<(ulong from, byte[] data, int player)> inbox = new List<(ulong, byte[], int)>();
-
-		/// <summary>The most held unread (a world not built yet reads none): the oldest go, and a Hello makes up for them.</summary>
-		private const int InboxMost = 4096;
-
-		/// <summary>A traffic message came (from any thread).</summary>
-		internal static void Received(ulong from, byte[] data)
+		/// <summary>A quaternion's part (-1 to 1) in two bytes, and back.</summary>
+		private static short Pack(float q)
 		{
-			Hold(from, data, 0);
+			return (short)Math.Max(-32767, Math.Min(32767, (int)Math.Round(q * 32767f)));
 		}
 
-		/// <summary>A player joined (<paramref name="joined"/>) or left the room (from any thread).</summary>
-		internal static void PlayerEvent(ulong id, bool joined)
+		private static float Unpack(short q)
 		{
-			Hold(id, null, joined ? 1 : -1);
-		}
-
-		private static void Hold(ulong from, byte[] data, int player)
-		{
-			lock (inbox)
-			{
-				if (inbox.Count >= InboxMost)
-				{
-					inbox.RemoveAt(0);
-				}
-				inbox.Add((from, data, player));
-			}
+			return q / 32767f;
 		}
 
 		/// <summary>
-		/// What came since the last call, in order (null if nothing): a message (player 0), or a player who joined (1) or left (-1).
-		/// </summary>
-		internal static List<(ulong from, byte[] data, int player)> Take()
-		{
-			lock (inbox)
-			{
-				if (inbox.Count == 0)
-				{
-					return null;
-				}
-				List<(ulong, byte[], int)> list = new List<(ulong, byte[], int)>(inbox);
-				inbox.Clear();
-				return list;
-			}
-		}
-
-		/// <summary>Drops the states held (between races, or before the day is built), keeping the rest for the room to read.</summary>
-		internal static void DropStates()
-		{
-			lock (inbox)
-			{
-				inbox.RemoveAll(e => e.data != null && e.data.Length > 2 && e.data[2] == (byte)Msg.States);
-			}
-		}
-
-		/// <summary>The room's host's id, set by the game (the sim: machine 1's), for reading the host's clock.</summary>
-		internal ulong HostId;
-
-		private static short Pack(float q) => (short)Math.Max(-32767, Math.Min(32767, (int)Math.Round(q * 32767f)));
-
-		private static float Unpack(short v) => v / 32767f;
-
-		/// <summary>The settled drivers and entries, in one string, for the sim to compare machines.</summary>
-		internal string Fingerprint()
-		{
-			List<int> keys = new List<int>(cars.Keys);
-			keys.Sort();
-			var sb = new System.Text.StringBuilder();
-			foreach (int k in keys)
-			{
-				Car c = cars[k];
-				// On time and no entry are the same.
-				Op op = c.Op.Kind == OpKind.OnTime ? default : c.Op;
-				if (c.Gen == 0 && c.Driver == 0UL && op.Kind == OpKind.None)
-				{
-					continue;
-				}
-				sb.Append(k).Append(':').Append(c.Gen).Append(':').Append(c.Driver).Append(':').Append((int)op.Kind).Append(':').Append(op.Leg).Append(':').Append(op.W.ToString("R")).Append(':').Append(op.D.ToString("R")).Append(';');
-			}
-			return sb.ToString();
-		}
-
-		/// <summary>
-		/// A stand-in's playback: the states of a car another machine drives, played back a little behind the newest (<see cref="Delay"/>
-		/// and however unevenly they come), smoothly between two states on the driver's clock (mapped to this machine's by the least delay
-		/// seen, the playback's clock eased, never stepped, when that changes), carried on with its velocity for up to <see cref="Coast"/>
-		/// past the newest if states stop coming, then held. Pure arithmetic (the sim checks it with drops and jitter).
+		/// A stand-in's playback (the old room's, carried over): the states of a car another machine has the body of, played back a little
+		/// behind the newest (<see cref="Delay"/> and however unevenly they come), smoothly between two states on the sender's clock (mapped to
+		/// this machine's by the least delay seen, the playback's clock eased, never stepped, when that changes), carried on with its velocity
+		/// for up to <see cref="Coast"/> past the newest if states stop coming, then held. Pure arithmetic (trafficsim checks it with drops and
+		/// jitter).
 		/// </summary>
 		internal sealed class Playback
 		{
@@ -1125,14 +1070,19 @@ namespace HalfGripOpenWorld
 			internal const double Coast = 0.6;
 			/// <summary>How much faster or slower than real time the playback may run to close on where it should be (so it never jumps).</summary>
 			private const double Ease = 0.08;
+			/// <summary>Two states this far apart (units) are a jump, not a drive between them.</summary>
+			private const float Jump = 60f;
 
 			private readonly List<State> states = new List<State>();
-			/// <summary>The least (this machine's clock − the driver's) seen lately: the driver's clock is this machine's minus it, at the fastest delivery.</summary>
+			/// <summary>The least (this machine's clock − the sender's) seen lately: the sender's clock is this machine's minus it, at the fastest delivery.</summary>
 			private double lag = double.MaxValue;
 			/// <summary>How much later than the fastest the states come (decaying slowly): the playback stays that far further behind.</summary>
 			private double spread;
-			/// <summary>The driver's clock the playback is at, and this machine's real time when it was (NaN: not started).</summary>
+			/// <summary>The sender's clock the playback is at, and this machine's real time when it was (NaN: not started).</summary>
 			private double play = double.NaN, playedAt;
+
+			/// <summary>This machine's real time when the newest state came.</summary>
+			internal double LastCame = double.NegativeInfinity;
 
 			internal int Count => states.Count;
 
@@ -1144,6 +1094,7 @@ namespace HalfGripOpenWorld
 				lag = double.MaxValue;
 				spread = 0.0;
 				play = double.NaN;
+				LastCame = double.NegativeInfinity;
 			}
 
 			/// <summary>A state came at this machine's real time <paramref name="now"/>.</summary>
@@ -1156,7 +1107,8 @@ namespace HalfGripOpenWorld
 					lag = l;
 				}
 				spread = Math.Max(spread * 0.98, l - lag);
-				// In the driver's order (unreliable messages can come out of order or twice).
+				LastCame = Math.Max(LastCame, now);
+				// In the sender's order (unreliable messages can come out of order or twice).
 				int i = states.Count;
 				while (i > 0 && states[i - 1].Stamp > s.Stamp)
 				{
@@ -1175,7 +1127,7 @@ namespace HalfGripOpenWorld
 			}
 
 			/// <summary>
-			/// The driver's clock to play at, at this machine's real time <paramref name="now"/>: real time on from the last call, eased by at
+			/// The sender's clock to play at, at this machine's real time <paramref name="now"/>: real time on from the last call, eased by at
 			/// most <see cref="Ease"/> toward the fastest delivery's clock less the delay (taken at once if it is over a second off).
 			/// </summary>
 			internal double PlayAt(double now)
@@ -1194,7 +1146,7 @@ namespace HalfGripOpenWorld
 				return play;
 			}
 
-			/// <summary>Where the stand-in is at this machine's real time <paramref name="now"/> (call once a frame): false if no state has come.</summary>
+			/// <summary>Where the stand-in is at this machine's real time <paramref name="now"/> (call once a frame or physics step): false if no state has come.</summary>
 			internal bool Sample(double now, out State at)
 			{
 				at = default;
@@ -1209,7 +1161,7 @@ namespace HalfGripOpenWorld
 					// state coming late lands where the car is drawn.
 					at = states[0];
 					float back = (float)Math.Max(-Coast, t - at.Stamp);
-					if (!at.Stopped)
+					if (!at.Loose)
 					{
 						at.X += at.Vx * back;
 						at.Y += at.Vy * back;
@@ -1225,7 +1177,10 @@ namespace HalfGripOpenWorld
 						State a = states[i - 1], b = states[i];
 						double span = b.Stamp - a.Stamp;
 						float u = span > 1e-6 ? (float)((t - a.Stamp) / span) : 1f;
-						at = Lerp(a, b, u);
+						float jx = b.X - a.X, jz = b.Z - a.Z;
+						// Further apart than any car goes between two states (the highway's wrap, a body put down elsewhere): a step, not a
+						// glide across the map.
+						at = jx * jx + jz * jz > Jump * Jump ? (u < 0.5f ? a : b) : Lerp(a, b, u);
 						at.Stamp = t;
 						return true;
 					}
@@ -1233,12 +1188,11 @@ namespace HalfGripOpenWorld
 				State n = Newest;
 				float ahead = (float)Math.Min(Coast, t - n.Stamp);
 				at = n;
-				if (!n.Stopped)
+				if (!n.Loose)
 				{
 					at.X += n.Vx * ahead;
 					at.Y += n.Vy * ahead;
 					at.Z += n.Vz * ahead;
-					at.P += (float)Math.Sqrt(n.Vx * n.Vx + n.Vz * n.Vz) * ahead;
 				}
 				at.Stamp = n.Stamp + ahead;
 				return true;
@@ -1253,7 +1207,6 @@ namespace HalfGripOpenWorld
 				s.Vx = a.Vx + (b.Vx - a.Vx) * u;
 				s.Vy = a.Vy + (b.Vy - a.Vy) * u;
 				s.Vz = a.Vz + (b.Vz - a.Vz) * u;
-				s.P = a.Leg == b.Leg ? a.P + (b.P - a.P) * u : b.P;
 				// The shorter way round (q and -q are the same turn), then normalised.
 				float dot = a.Qx * b.Qx + a.Qy * b.Qy + a.Qz * b.Qz + a.Qw * b.Qw;
 				float sgn = dot < 0f ? -1f : 1f;
@@ -1270,6 +1223,80 @@ namespace HalfGripOpenWorld
 					s.Qw /= len;
 				}
 				return s;
+			}
+		}
+
+		// ---- the network's thread ----------------------------------------------------------------------------------
+
+		/// <summary>Traffic messages come on the network's own thread or the main one: held here until the room reads them each frame.</summary>
+		private static readonly List<(ulong from, byte[] data)> inbox = new List<(ulong, byte[])>();
+
+		/// <summary>The most messages held unread (a state comes in a few hundred pieces): the oldest go.</summary>
+		private const int InboxMost = 8192;
+
+		internal static void Received(ulong from, byte[] data)
+		{
+			lock (inbox)
+			{
+				if (inbox.Count >= InboxMost)
+				{
+					inbox.RemoveAt(0);
+				}
+				inbox.Add((from, data));
+			}
+		}
+
+		/// <summary>Players joining and leaving the room, held as the messages are (the network's events), read with them.</summary>
+		private static readonly List<(ulong id, bool joined)> playerEvents = new List<(ulong, bool)>();
+
+		internal static void PlayerEvent(ulong id, bool joined)
+		{
+			lock (inbox)
+			{
+				if (playerEvents.Count < 256)
+				{
+					playerEvents.Add((id, joined));
+				}
+			}
+		}
+
+		/// <summary>The players joined and left since the last call, in order (null if none).</summary>
+		internal static List<(ulong id, bool joined)> TakePlayerEvents()
+		{
+			lock (inbox)
+			{
+				if (playerEvents.Count == 0)
+				{
+					return null;
+				}
+				List<(ulong, bool)> list = new List<(ulong, bool)>(playerEvents);
+				playerEvents.Clear();
+				return list;
+			}
+		}
+
+		/// <summary>Everything held dropped (a race over: the next one's room starts afresh).</summary>
+		internal static void DropAll()
+		{
+			lock (inbox)
+			{
+				inbox.Clear();
+				playerEvents.Clear();
+			}
+		}
+
+		/// <summary>The messages come since the last call, in the order they came (null if none).</summary>
+		internal static List<(ulong from, byte[] data)> Take()
+		{
+			lock (inbox)
+			{
+				if (inbox.Count == 0)
+				{
+					return null;
+				}
+				List<(ulong, byte[])> list = new List<(ulong, byte[])>(inbox);
+				inbox.Clear();
+				return list;
 			}
 		}
 	}

@@ -161,8 +161,8 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
-		/// The traffic's messages (<see cref="TrafficRoom"/>), in a room only. The states go unreliably (15 a second: a lost one is made up
-		/// by the next); everything else reliably. They share the one handler, told apart by their first byte (<see cref="TrafficRoom.Tag"/>).
+		/// The traffic's messages (<see cref="TrafficRoom"/>, lockstep), in a room only, told apart by their first byte
+		/// (<see cref="TrafficRoom.Tag"/>) as the deer's are.
 		/// </summary>
 		internal static void TrafficToHost(byte[] data)
 		{
@@ -172,11 +172,20 @@ namespace HalfGripOpenWorld
 			}
 		}
 
-		internal static void TrafficToAll(byte[] data, bool reliable)
+		internal static void TrafficToAll(byte[] data)
 		{
 			if (InRoom && ctx != null)
 			{
-				ctx.Net.Send(data, HalfGripTools.Net.Everyone, reliable);
+				ctx.Net.Send(data);
+			}
+		}
+
+		/// <summary>The stand-ins' states, unreliably (one lost is not missed: the next comes a fifteenth of a second later).</summary>
+		internal static void TrafficToAllFast(byte[] data)
+		{
+			if (InRoom && ctx != null)
+			{
+				ctx.Net.Send(data, HalfGripTools.Net.Everyone, false);
 			}
 		}
 

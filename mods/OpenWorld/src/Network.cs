@@ -101,6 +101,12 @@ namespace HalfGripOpenWorld
 			public double Taper0, Taper1;
 			/// <summary>The road's start (0) or end (1) is a dead end: no road there, so the road is rounded off into the ground (<see cref="DeadEnds"/>).</summary>
 			public bool Dead0, Dead1;
+			/// <summary>
+			/// The road widened by <see cref="Wide"/> (a lane, for a left-turn bay in its middle: <see cref="TurnBays"/>) from
+			/// <see cref="WideA1"/> to <see cref="WideB0"/> along it, tapering in from <see cref="WideA0"/> and out to <see cref="WideB1"/>
+			/// past <see cref="WideB0"/>; 0 for none (every other road).
+			/// </summary>
+			public double Wide, WideA0, WideA1, WideB0, WideB1;
 			public int Count => X.Length;
 		}
 
@@ -119,8 +125,10 @@ namespace HalfGripOpenWorld
 
 		private static readonly Class[] Classes =
 		{
-			// Half widths: a lane is 11 units (a car is about 5.4 wide). Trunk: two carriageways of two lanes and a median.
-			new Class { Half = 33.0, Grade = 0.05, Window = 40, Keep = 6, Rounds = 4, Soft = 0.035, Steep = 8.0, Bank = 160.0 },
+			// Half widths: a lane is 11 units (a car is about 5.4 wide). Trunk: two carriageways of two lanes either side of a grass
+			// median 24 wide (left-turn bays cut into it at the junctions), a paved shoulder of 4 outside each (TrunkLanes). 66 across
+			// until 0.34.0; then a median of 10 and shoulders a lane wide for the junctions' deceleration and acceleration lanes.
+			new Class { Half = 40.0, Grade = 0.05, Window = 40, Keep = 6, Rounds = 4, Soft = 0.035, Steep = 8.0, Bank = 160.0 },
 			new Class { Half = 14.0, Grade = 0.07, Window = 22, Keep = 4, Rounds = 3, Soft = 0.05, Steep = 5.0, Bank = 120.0 },
 			new Class { Half = 12.0, Grade = 0.09, Window = 14, Keep = 3, Rounds = 3, Soft = 0.07, Steep = 3.0, Bank = 90.0 },
 			new Class { Half = 10.0, Grade = 0.11, Window = 3, Keep = 1, Rounds = 2, Soft = 0.09, Steep = 2.0, Bank = 30.0 },
@@ -205,6 +213,14 @@ namespace HalfGripOpenWorld
 		/// cosine (a constant, so no <c>Math.Cos</c> in the layout).
 		/// </summary>
 		private const double JointTurn = 0.25881904510252074;
+
+		/// <summary>
+		/// The sharpest bend for two roads that are the only ones ending at a place: 125 degrees, as its cosine (Harrow's corner turns 101, Farm 62's yard 120.5). Two town streets meeting
+		/// end to end at about a right angle (an L) were neither a joint nor a hub (three roads or more), so each was cut square for the other
+		/// and the outside of the corner was ground (Harrow, the worst hole in meshcheck's holes); drawn as one road round the bend the
+		/// corner is paved, mitred.
+		/// </summary>
+		private const double CornerTurn = -0.573576436351046;
 
 		/// <summary>Length of the apron round a cut, over which the road is brought to meet the other road's surface.</summary>
 		private const double Apron = 16.0;
@@ -291,6 +307,7 @@ namespace HalfGripOpenWorld
 					System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
 					Build();
 					Wrap.Find();
+					TrunkLanes.Build();
 					BuildMs = watch.Elapsed.TotalMilliseconds;
 					built = true;
 				}
@@ -441,8 +458,11 @@ namespace HalfGripOpenWorld
 			// The farms' and roadside houses' drives, each with its mailbox.
 			Drives(new Rng(Noise.Mix(WorldGen.Seed + 9800UL)));
 
+			// The left-turn bays, before the junctions: the roads widened for them are cut and met at their drawn width.
+			Bays();
 			// The junctions, now every road is in, and the dead ends; then the samples near bridges.
 			Junctions();
+			UnpavedMouths();
 			DeadEnds();
 			Abutments();
 			Index();
@@ -890,6 +910,9 @@ namespace HalfGripOpenWorld
 
 		internal static readonly List<Home> Homes = new List<Home>();
 
+		/// <summary>A road ending this near the sample a farm's lane is split at for its drive is brought to end there.</summary>
+		private const double MeetMove = 6.0;
+
 		/// <summary>A farm's lane no longer than this that still ends at the farm becomes its drive.</summary>
 		private const double DriveLongest = 600.0;
 
@@ -947,6 +970,25 @@ namespace HalfGripOpenWorld
 					continue;
 				}
 				int joined = segments.Hit;
+				// The road that meets the lane there ends on it a few units from the sample it is split at: its end goes to that sample,
+				// so the drive, the lane and it end at one point. Ending apart, the drive and the lane met a through way off the farm at
+				// three points and the joint between them left a wedge of ground showing (Farm 82, the lane graph's lines over it).
+				if (e < spur.Count - 1)
+				{
+					Road other = Roads[joined];
+					for (int k = 0; k < other.Count; k += other.Count - 1)
+					{
+						double dx = other.X[k] - spur.X[e], dz = other.Z[k] - spur.Z[e];
+						if (dx * dx + dz * dz < MeetMove * MeetMove)
+						{
+							other.X[k] = spur.X[e];
+							other.Z[k] = spur.Z[e];
+							Lengths(other);
+							segments.Replace(joined, other, other);
+							break;
+						}
+					}
+				}
 				Road drive = e == spur.Count - 1 ? spur : Split(lane, e);
 				drive.Kind = RoadKind.Drive;
 				drive.Half = HalfOf(RoadKind.Drive);
@@ -1061,7 +1103,9 @@ namespace HalfGripOpenWorld
 				{
 					double px = cx + uz * a * (HomeWidth * 0.5 + 4.0) + ux * b * (HomeDepth * 0.5 + 4.0);
 					double pz = cz - ux * a * (HomeWidth * 0.5 + 4.0) + uz * b * (HomeDepth * 0.5 + 4.0);
-					if (!Clear(px, pz, -1) || segments.Snap(px, pz, 18.0, -1, out double _, out double _, out double _))
+					// 18 from any road's line, and from the trunk's its half width more (80 across since 0.34.0: 18 from its line is on it).
+					if (!Clear(px, pz, -1) || segments.Snap(px, pz, 18.0, -1, out double _, out double _, out double _)
+						|| segments.Snap(px, pz, Classes[0].Half + 10.0, -1, out double _, out double _, out double _, RoadKind.Trunk))
 					{
 						return;
 					}
@@ -1442,6 +1486,13 @@ namespace HalfGripOpenWorld
 				}
 				else if (SnapJoin(router.X(path[e + 1]), router.Z(path[e + 1]), 140.0, out double px3, out double pz3, out double py3))
 				{
+					// A through way whose route goes straight back along the road it starts from (its first cell the dead end, its next
+					// on that road): the forced first stretch would snap back onto that road and lie on top of it, a second lane laid
+					// along the first (four farms' lanes, their junctions' stop lines on the other's paving). Nothing to build there.
+					if (fromStart && s == 0 && segments.Hit >= 0 && EndsAt(Roads[segments.Hit], ax, az))
+					{
+						continue;
+					}
 					ToEnd(kind, ref px3, ref pz3, ref py3);
 					pts.Add((px3, pz3));
 					pinEnd = py3;
@@ -1452,10 +1503,40 @@ namespace HalfGripOpenWorld
 				}
 				Class cl = Classes[(int)kind];
 				List<(double x, double z)> line = Wobble(Smooth(pts, cl.Keep, cl.Rounds), kind);
+				line.Reverse();
+				line = Unhook(line);
+				line.Reverse();
+				line = Unhook(line);
+				if (kind == RoadKind.Lane)
+				{
+					line.Reverse();
+					line = Unbeside(line, cl.Half, ref pinStart);
+					line.Reverse();
+					line = Unbeside(line, cl.Half, ref pinEnd);
+					line.Reverse();
+					line = Squared(line, ref pinStart);
+					line.Reverse();
+					line = Squared(line, ref pinEnd);
+				}
+				if (kind == RoadKind.Lane || kind == RoadKind.Street)
+				{
+					line.Reverse();
+					line = Faired(line, cl.Half);
+					line.Reverse();
+					line = Faired(line, cl.Half);
+				}
 				Road road = Make(kind, name, line);
 				if (road.Count < 6)
 				{
 					continue;
+				}
+				// A lane's through way that meets a road straight away (see ThroughShortest), or turns back on the road it carries on
+				// from by more than two roads alone at a place may join at (CornerTurn), is not built at all: the routed one may set off
+				// anywhere within 120 degrees, and some went straight back beside their own lane, a V with ground in its crotch (Farm 16,
+				// Farm 83).
+				if (fromStart && s == 0 && kind == RoadKind.Lane && (road.S[road.Count - 1] < ThroughShortest || TurnsBack(road, ax, az)))
+				{
+					return made;
 				}
 				pins.Add((0, double.IsNaN(pinStart) ? WorldGen.Base(road.X[0], road.Z[0]) : pinStart));
 				for (int i = 1; s == 0 && i < road.Count - 1 && road.S[i] <= level; i++)
@@ -1476,6 +1557,266 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
+		/// A lane's end that runs in alongside the road it ends on, cut back to where it first comes close and taken square onto that road
+		/// from there. A link routed to a farm reached the farm's own lane a cell out and ran beside it, a lane's width of grass between,
+		/// all the way to the farmyard (77 road ends lay beside another road; the lane graph's lines ran over the grass between them).
+		/// The line's last point is the end; <paramref name="pin"/>, the end's height, is set when it moves. Where two roads meet at the
+		/// end (another lane's end on a lane passing through), each is looked at: the one the line was snapped to there was the lane
+		/// ending, not the farm's lane it ran beside (Farm 88's yard).
+		/// </summary>
+		private static List<(double x, double z)> Unbeside(List<(double x, double z)> line, double half, ref double pin)
+		{
+			int last = line.Count - 1;
+			if (last < 4 || !segments.Snap(line[last].x, line[last].z, 4.0, -1, out double _, out double _, out double _) || segments.Hit < 0)
+			{
+				return line;
+			}
+			int first = segments.Hit;
+			List<(double x, double z)> cut = Unbeside(line, half, first, ref pin);
+			if (cut == line && segments.Snap(line[last].x, line[last].z, 4.0, first, out double _, out double _, out double _) && segments.Hit >= 0)
+			{
+				cut = Unbeside(line, half, segments.Hit, ref pin);
+			}
+			return cut;
+		}
+
+		/// <summary>The line's end cut back from beside road <paramref name="on"/> (see the other overload), or the line itself.</summary>
+		private static List<(double x, double z)> Unbeside(List<(double x, double z)> line, double half, int on, ref double pin)
+		{
+			int last = line.Count - 1;
+			Road road = Roads[on];
+			if (Unpaved(road.Kind) || road.Kind >= RoadKind.Rally)
+			{
+				return line;
+			}
+			double reach = road.Half + half + BesideGap;
+			int m = last;
+			while (m > 2 && segments.Nearest(on, line[m - 1].x, line[m - 1].z, reach, out double _, out int _, out double _))
+			{
+				m--;
+			}
+			double run = 0.0;
+			for (int i = m; i < last; i++)
+			{
+				double dx = line[i + 1].x - line[i].x, dz = line[i + 1].z - line[i].z;
+				run += Math.Sqrt(dx * dx + dz * dz);
+			}
+			// Coming in square, a lane is within reach for about the reach itself; a run much longer than that lies alongside.
+			if (run < reach * 1.6 + 10.0 || !segments.Nearest(on, line[m].x, line[m].z, reach + 1.0, out double _, out int k, out double t))
+			{
+				return line;
+			}
+			List<(double x, double z)> cut = line.GetRange(0, m + 1);
+			cut.Add((road.X[k] + (road.X[k + 1] - road.X[k]) * t, road.Z[k] + (road.Z[k + 1] - road.Z[k]) * t));
+			pin = road.Y[k] + (road.Y[k + 1] - road.Y[k]) * t;
+			return cut;
+		}
+
+		/// <summary>
+		/// A routed line that runs past its end and turns back to it, cut where it passes the end nearest and taken straight there. The
+		/// route's last cell's middle lies beyond the end, so the smoothed line went on past and hooked back: the main road into Kestrel
+		/// overshot its end by 15 units and came into the junction sideways, its rounded end over the ground beyond. The line's last
+		/// point is the end.
+		/// </summary>
+		private static List<(double x, double z)> Unhook(List<(double x, double z)> line)
+		{
+			int last = line.Count - 1;
+			if (last < 6)
+			{
+				return line;
+			}
+			(double ex, double ez) = line[last];
+			// The first point within reach of the end after which the line heads away from it.
+			int m = -1;
+			for (int i = last - 1; i >= 1; i--)
+			{
+				double dx = line[i].x - ex, dz = line[i].z - ez;
+				if (dx * dx + dz * dz > HookReach * HookReach * 4.0)
+				{
+					break;
+				}
+				double tx = line[i + 1].x - line[i].x, tz = line[i + 1].z - line[i].z;
+				if (tx * (ex - line[i].x) + tz * (ez - line[i].z) < 0.0)
+				{
+					m = i;
+				}
+			}
+			if (m < 0)
+			{
+				return line;
+			}
+			// Back from there while the way straight to the end turns more than 20 degrees off the line coming in (a hub takes a sharper
+			// turn near a road's end for a hook too, and starts its arm back before it).
+			while (m > 1)
+			{
+				double ix = line[m].x - line[m - 1].x, iz = line[m].z - line[m - 1].z, ox = ex - line[m].x, oz = ez - line[m].z;
+				double il = Math.Sqrt(ix * ix + iz * iz), ol = Math.Sqrt(ox * ox + oz * oz);
+				double dx = line[m - 1].x - ex, dz = line[m - 1].z - ez;
+				if (il <= 0.0 || ol <= 0.0 || (ix * ox + iz * oz) / (il * ol) > 0.9397 || dx * dx + dz * dz > HookReach * HookReach * 4.0)
+				{
+					break;
+				}
+				m--;
+			}
+			// Eased into the end from 40 or more back, leaving along the line (a quadratic whose handle lies along it): taken straight
+			// there, the line kinked up to 20 degrees where it was cut, and a road meeting it at the kink left a sliver of ground in its
+			// mouth (Kestrel's main road, where the Harrow road meets it).
+			int a = m;
+			while (a > 1 && Dist(line[a], (ex, ez)) < UnhookEase)
+			{
+				a--;
+			}
+			(double x, double z) A = line[a];
+			Unit(A.x - line[a - 1].x, A.z - line[a - 1].z, out double hx, out double hz);
+			double reachE = Dist(A, (ex, ez));
+			double cx = A.x + hx * reachE * 0.5, cz = A.z + hz * reachE * 0.5;
+			List<(double x, double z)> cut = line.GetRange(0, a + 1);
+			for (int q = 1; q <= 16; q++)
+			{
+				double t = q / 16.0, u = 1.0 - t;
+				cut.Add((u * u * A.x + 2.0 * u * t * cx + t * t * ex, u * u * A.z + 2.0 * u * t * cz + t * t * ez));
+			}
+			return Lines.Resample(cut, Step);
+		}
+
+		/// <summary>How far back from its end an unhooked line starts to bend round to it (<see cref="Unhook"/>).</summary>
+		private const double UnhookEase = 40.0;
+
+		/// <summary>How near a line must pass its end for the rest of it to count as a hook back to it.</summary>
+		private const double HookReach = 20.0;
+
+		/// <summary>
+		/// A routed lane's end on a road at a slant brought round to meet it square (<see cref="SquareEnd"/>, as walked roads and town
+		/// streets are), where that can be done without crossing another road; left as it was where it can't (never made a dead end).
+		/// Lanes meeting at 25 degrees left a sliver of ground in the acute corner of the mouth, and right turns into them ran over it
+		/// and the verge. The line's last point is the end; <paramref name="pin"/>, its height, is set when it moves.
+		/// </summary>
+		private static List<(double x, double z)> Squared(List<(double x, double z)> line, ref double pin)
+		{
+			int last = line.Count - 1;
+			if (last < 4 || !segments.Snap(line[last].x, line[last].z, 4.0, -1, out double _, out double _, out double py) || segments.Hit < 0)
+			{
+				return line;
+			}
+			Road road = Roads[segments.Hit];
+			if (Unpaved(road.Kind) || road.Kind >= RoadKind.Rally || EndsAt(road, line[last].x, line[last].z))
+			{
+				return line;
+			}
+			List<(double x, double z)> pts = new List<(double x, double z)>(line);
+			End end = new End { Road = segments.Hit, X = line[last].x, Z = line[last].z, Y = double.IsNaN(pin) ? py : pin };
+			SquareEnd(pts, ref end);
+			if (end.Road < 0)
+			{
+				return line;
+			}
+			pin = end.Y;
+			return Lines.Resample(pts, Step);
+		}
+
+		/// <summary>
+		/// A line whose last stretch (where its mouth or joint is drawn: half its width, the flare and its length) kinks more than 45
+		/// degrees, its tail from about 40 back replaced by a smooth curve to the same end. An end moved onto another road's end after
+		/// routing (<see cref="ToEnd"/>) kinked a lane 60 degrees 24 from its end, so it could not join the street it carries on into
+		/// (<see cref="Hooked"/>) and the corner between them was ground (Ivybridge). The line's last point is the end.
+		/// </summary>
+		private static List<(double x, double z)> Faired(List<(double x, double z)> line, double half)
+		{
+			int last = line.Count - 1;
+			if (last < 8)
+			{
+				return line;
+			}
+			double reach = half + Flare + FlareLength + Step;
+			Unit(line[last].x - line[last - 1].x, line[last].z - line[last - 1].z, out double lx, out double lz);
+			bool kinked = false;
+			double back = 0.0;
+			for (int i = last - 1; i >= 1 && back < reach; i--)
+			{
+				back += Math.Sqrt((line[i + 1].x - line[i].x) * (line[i + 1].x - line[i].x) + (line[i + 1].z - line[i].z) * (line[i + 1].z - line[i].z));
+				Unit(line[i].x - line[i - 1].x, line[i].z - line[i - 1].z, out double px, out double pz);
+				kinked |= px * lx + pz * lz < 0.7071;
+			}
+			if (!kinked)
+			{
+				return line;
+			}
+			// From the point about FairBack back, leaving along the line there, arriving along the chord.
+			int p = last;
+			back = 0.0;
+			while (p > 1 && back < FairBack)
+			{
+				back += Math.Sqrt((line[p].x - line[p - 1].x) * (line[p].x - line[p - 1].x) + (line[p].z - line[p - 1].z) * (line[p].z - line[p - 1].z));
+				p--;
+			}
+			(double x, double z) a = line[p], e = line[last];
+			Unit(a.x - line[p - 1].x, a.z - line[p - 1].z, out double hx, out double hz);
+			double dist = Math.Sqrt((e.x - a.x) * (e.x - a.x) + (e.z - a.z) * (e.z - a.z));
+			Unit(e.x - a.x, e.z - a.z, out double cx, out double cz);
+			double c1x = a.x + hx * dist * 0.4, c1z = a.z + hz * dist * 0.4, c2x = e.x - cx * dist * 0.3, c2z = e.z - cz * dist * 0.3;
+			List<(double x, double z)> faired = line.GetRange(0, p + 1);
+			for (int m = 1; m <= 12; m++)
+			{
+				double t = m / 12.0, u = 1.0 - t;
+				faired.Add((u * u * u * a.x + 3.0 * u * u * t * c1x + 3.0 * u * t * t * c2x + t * t * t * e.x, u * u * u * a.z + 3.0 * u * u * t * c1z + 3.0 * u * t * t * c2z + t * t * t * e.z));
+			}
+			return Lines.Resample(faired, Step);
+		}
+
+		/// <summary>How far back from its end a kinked line is faired (<see cref="Faired"/>).</summary>
+		private const double FairBack = 96.0;
+
+		/// <summary>How far beyond both roads' edges a lane's end still counts as alongside the road it ends on.</summary>
+		private const double BesideGap = 10.0;
+
+		/// <summary>
+		/// Whether (x, z) is at a T between roads a and b (one ends there on the other, which carries on: <see cref="Segments.Tee"/>), and
+		/// if so whether a is the one drawn over the other there. For the tools, which otherwise take the bigger road as on top.
+		/// </summary>
+		internal static bool TeeOver(int a, int b, double x, double z, out bool aOver)
+		{
+			aOver = false;
+			Road road = Roads[a];
+			if (!segments.Nearest(a, x, z, road.Half + 2.0, out double _, out int k, out double t) || !Segments.TeeAt(road, k, t, b, x, z, out bool ends))
+			{
+				return false;
+			}
+			aOver = !ends;
+			return true;
+		}
+
+		/// <summary>Whether a road setting off from another road's end at (x, z) turns back from that road's way by more than <see cref="CornerTurn"/>.</summary>
+		private static bool TurnsBack(Road made, double x, double z)
+		{
+			Unit(made.X[2] - made.X[0], made.Z[2] - made.Z[0], out double mx, out double mz);
+			foreach (int o in segments.RoadsNear(x, z, 4.0))
+			{
+				Road road = Roads[o];
+				foreach ((int k, int nk) in new[] { (0, 2), (road.Count - 1, road.Count - 3) })
+				{
+					if (road.Count < 3 || Math.Abs(road.X[k] - x) + Math.Abs(road.Z[k] - z) > 1.0)
+					{
+						continue;
+					}
+					// Its way out of that end against the new road's way on.
+					Unit(road.X[k] - road.X[nk], road.Z[k] - road.Z[nk], out double ox, out double oz);
+					if (ox * mx + oz * mz < CornerTurn)
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		/// <summary>Whether one of the road's ends is within a unit of (x, z).</summary>
+		private static bool EndsAt(Road road, double x, double z)
+		{
+			int last = road.Count - 1;
+			return Math.Abs(road.X[0] - x) + Math.Abs(road.Z[0] - z) < 1.0 || Math.Abs(road.X[last] - x) + Math.Abs(road.Z[last] - z) < 1.0;
+		}
+
+		/// <summary>
 		/// How far a routed stretch's end looks for the road whose cell it reached when that road is not within the usual reach. A road's
 		/// cells are the ones it was routed through, but its smoothed line can run well off them (the trunk's by up to about 270 units),
 		/// so the end found nothing, stopped in the fields a cell short, and Westhaven's only road out (its link to the trunk) and the
@@ -1490,7 +1831,7 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>A back road's end that lands this near another road's end goes to that end (see <see cref="ToEnd"/>).</summary>
-		private const double EndSnap = 30.0;
+		private const double EndSnap = 40.0;
 
 		/// <summary>
 		/// A lane's (or smaller road's) end snapped onto the road last hit (<see cref="Segments.Snap"/>) at (x, z): if that is within
@@ -1887,6 +2228,60 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
+		/// A farm track's, footpath's or drive's end on another such ribbon takes that ribbon's slope across its own width, fading out
+		/// over <see cref="UnpavedMouth"/> behind: ribbons are drawn flat across, and a footpath meeting a track that climbs 1 in 10
+		/// had its uphill edge 0.14 under the track's bed (-7226, 3381). Paved mouths get their cross-fall from their cut (Level).
+		/// </summary>
+		private static void UnpavedMouths()
+		{
+			for (int r = 0; r < Roads.Count; r++)
+			{
+				Road road = Roads[r];
+				if (!Unpaved(road.Kind) || road.Kind >= RoadKind.Rally || road.Count < 3)
+				{
+					continue;
+				}
+				for (int end = 0; end < 2; end++)
+				{
+					int k = end == 0 ? 0 : road.Count - 1;
+					// (Not where it carries on into another road end to end: the two keep one edge.)
+					if ((end == 0 ? road.Joined0 : road.Joined1) || !segments.Snap(road.X[k], road.Z[k], 1.0, r, out double _, out double _, out double _) || segments.Hit < 0)
+					{
+						continue;
+					}
+					int on = segments.Hit;
+					Road other = Roads[on];
+					if (!Unpaved(other.Kind) || other.Kind >= RoadKind.Rally || EndsAt(other, road.X[k], road.Z[k]) || !segments.Nearest(on, road.X[k], road.Z[k], 2.0, out double _, out int seg, out double _))
+					{
+						continue;
+					}
+					double ds = other.S[seg + 1] - other.S[seg];
+					if (ds <= 1e-9)
+					{
+						continue;
+					}
+					double grade = (other.Y[seg + 1] - other.Y[seg]) / ds;
+					double ox = (other.X[seg + 1] - other.X[seg]) / ds, oz = (other.Z[seg + 1] - other.Z[seg]) / ds;
+					Side(road, k, out double sx, out double sz);
+					double tilt = grade * (sx * ox + sz * oz);
+					for (int j = 0; j < road.Count; j++)
+					{
+						int at = end == 0 ? j : road.Count - 1 - j;
+						double back = Math.Abs(road.S[at] - road.S[k]);
+						if (back >= UnpavedMouth)
+						{
+							break;
+						}
+						road.Tilt[at] += tilt * (1.0 - back / UnpavedMouth);
+					}
+				}
+			}
+		}
+
+		/// <summary>How far back from its end an unpaved road's cross-fall to the ribbon it meets fades out (<see cref="UnpavedMouths"/>).</summary>
+		private const double UnpavedMouth = 24.0;
+
+		/// <summary>
 		/// Where each road (in the order built) runs onto the paving of a road that should be drawn over it, it is cut out, so the two
 		/// surfaces never overlap (where they did, the one underneath could poke through: a flat road across another on a grade is
 		/// higher at one edge than the other road there). Either side of the cut, the road's mouth flares out a little, and over the
@@ -1929,6 +2324,163 @@ namespace HalfGripOpenWorld
 				}
 			}
 			HubCuts();
+		}
+
+		/// <summary>
+		/// The left-turn bays (<see cref="TurnBays"/>): where a primary road ends on another in a T, the junction the lights' rule lights
+		/// (three main roads), the main road's traffic turning left into the side road gets a bay in the middle of the road, the road
+		/// widened by a lane for it. Most of the cars coming that way at Kingsbridge's T (the owner's node 6) turn left there, and stood
+		/// in the only lane waiting for the oncoming cars, the cars going on stuck behind them and the queue backing up through the
+		/// junction behind. The bay runs back from the junction's stop line to the junction before it (or <see cref="TurnBays.Longest"/>),
+		/// the widening on through that one and past the T, with tapers each end, clear of the junctions beyond. Before the junctions are
+		/// cut, so the side roads' mouths meet the widened edge.
+		/// </summary>
+		private static void Bays()
+		{
+			TurnBays.Bays.Clear();
+			for (int r = 0; r < Roads.Count; r++)
+			{
+				Road side = Roads[r];
+				if (side.Kind != RoadKind.Primary || side.Count < 4)
+				{
+					continue;
+				}
+				for (int end = 0; end < 2; end++)
+				{
+					int ke = end == 0 ? 0 : side.Count - 1;
+					double x = side.X[ke], z = side.Z[ke];
+					foreach (int o in segments.RoadsNear(x, z, 40.0))
+					{
+						Road main = Roads[o];
+						if (o == r || main.Kind != RoadKind.Primary || main.Wide > 0.0 || !segments.Nearest(o, x, z, main.Half + 3.0, out double d, out int k, out double t))
+						{
+							continue;
+						}
+						double js = main.S[k] + (main.S[k + 1] - main.S[k]) * t, length = main.S[main.Count - 1];
+						double my = main.Y[k] + (main.Y[k + 1] - main.Y[k]) * t;
+						// A T in the middle of the main road (not two roads meeting end to end), at one height.
+						if (js < TurnBays.EndClear || js > length - TurnBays.EndClear || Math.Abs(my - side.Y[ke]) > 4.0)
+						{
+							continue;
+						}
+						// Which side of the main road the side road lies on: a point well into it.
+						Locate(side, end == 0 ? Math.Min(side.S[side.Count - 1], main.Half + 25.0) : Math.Max(0.0, side.S[side.Count - 1] - main.Half - 25.0), out int i, out double f);
+						double px = side.X[i] + (side.X[i + 1] - side.X[i]) * f, pz = side.Z[i] + (side.Z[i + 1] - side.Z[i]) * f;
+						double tx = main.X[k + 1] - main.X[k], tz = main.Z[k + 1] - main.Z[k];
+						double cross = tx * (pz - (main.Z[k] + tz * t)) - tz * (px - (main.X[k] + tx * t));
+						// Only at the sites asked for.
+						bool site = false;
+						foreach ((double X, double Z) at in TurnBays.Sites)
+						{
+							site |= Math.Abs(at.X - x) < TurnBays.SiteReach && Math.Abs(at.Z - z) < TurnBays.SiteReach;
+						}
+						if (!site)
+						{
+							continue;
+						}
+						// Traffic keeps right: a side road left of the way the main road's distance grows is a left turn for the cars going
+						// that way.
+						Bay(o, r, js, cross > 0.0 ? 1 : -1);
+					}
+				}
+			}
+		}
+
+		/// <summary>The bay on road <paramref name="o"/> for its cars going <paramref name="dir"/> turning left at <paramref name="js"/> into road <paramref name="r"/>, and the road widened for it.</summary>
+		private static void Bay(int o, int r, double js, int dir)
+		{
+			Road main = Roads[o];
+			double length = main.S[main.Count - 1];
+			// The other junctions on the main road near this one, each side: where along it, and their road's half width; and the
+			// second behind (past the one behind), which the widening's taper keeps clear of. The road's own ends count (it begins or
+			// ends at a junction, or at nothing).
+			double back = double.MaxValue, backHalf = 0.0, ahead = double.MaxValue, beyond = double.MaxValue;
+			List<double> behind = new List<double>();
+			double reach = TurnBays.Longest + TurnBays.Taper + 60.0;
+			Locate(main, js, out int jk, out double jt);
+			Centre(main, jk, jt, out double jx, out double jz);
+			foreach (int q in segments.RoadsNear(jx, jz, reach))
+			{
+				Road other = Roads[q];
+				if (q == o || q == r || other.Kind > RoadKind.Lane || other.Kind == RoadKind.Trunk || other.Count < 2)
+				{
+					continue;
+				}
+				for (int k = 0; k < other.Count; k++)
+				{
+					if (!segments.Nearest(o, other.X[k], other.Z[k], main.Half + other.Half + 2.0, out double d, out int mk, out double mt))
+					{
+						continue;
+					}
+					double ms = main.S[mk] + (main.S[mk + 1] - main.S[mk]) * mt;
+					double my = main.Y[mk] + (main.Y[mk + 1] - main.Y[mk]) * mt;
+					if (Math.Abs(my - other.Y[k]) > 4.0)
+					{
+						continue;
+					}
+					// Behind: the side the bay's cars come from.
+					double along = (ms - js) * dir;
+					if (along < 0.0)
+					{
+						behind.Add(-along);
+						if (-along < back)
+						{
+							back = -along;
+							backHalf = other.Half;
+						}
+					}
+					else if (along > 0.0 && along < ahead)
+					{
+						ahead = along;
+					}
+				}
+			}
+			foreach (double d in behind)
+			{
+				if (d > back + backHalf + 10.0 && d < beyond)
+				{
+					beyond = d;
+				}
+			}
+			beyond = Math.Min(beyond, dir > 0 ? js : length - js);
+			ahead = Math.Min(ahead, dir > 0 ? length - js : js);
+			Road side = Roads[r];
+			// The bay: from the stop line (the side road's half width and a little, as the traffic's junction box) back to just past the
+			// junction behind, or as long as the longest.
+			double near = side.Half + TurnBays.StopBack;
+			double far = back < double.MaxValue ? back - backHalf - TurnBays.PastJunction : TurnBays.Longest;
+			far = Math.Min(far, TurnBays.Longest);
+			if (far - near < TurnBays.Shortest)
+			{
+				return;
+			}
+			// The widening: full from past the junction behind (or the bay's far end) to just past the T, its tapers clear of the
+			// junctions beyond.
+			double fullBack = back < double.MaxValue && back - backHalf - TurnBays.PastJunction <= TurnBays.Longest ? back + backHalf + TurnBays.PastJunction : far;
+			double fullAhead = side.Half + TurnBays.PastJunction;
+			double taperAhead = Math.Max(TurnBays.ShortTaper, Math.Min(TurnBays.Taper, ahead - fullAhead - TurnBays.PastJunction * 2.0));
+			double taperBack = Math.Max(TurnBays.ShortTaper, Math.Min(TurnBays.Taper, beyond - fullBack - TurnBays.PastJunction * 2.0));
+			double a0 = js - dir * (fullBack + taperBack), a1 = js - dir * fullBack, b0 = js + dir * fullAhead, b1 = js + dir * (fullAhead + taperAhead);
+			if (dir < 0)
+			{
+				(a0, b1) = (b1, a0);
+				(a1, b0) = (b0, a1);
+			}
+			if (a0 < 0.0 || b1 > length)
+			{
+				return;
+			}
+			main.Wide = TurnBays.Extra;
+			main.WideA0 = a0;
+			main.WideA1 = a1;
+			main.WideB0 = b0;
+			main.WideB1 = b1;
+			double s0 = js - dir * far, s1 = js - dir * near;
+			TurnBays.Bays.Add(new TurnBays.Bay
+			{
+				Road = o, Other = r, Dir = dir, Junction = js, S0 = Math.Min(s0, s1), S1 = Math.Max(s0, s1), SideHalf = side.Half,
+				Back = back < double.MaxValue ? js - dir * back : double.NaN, BackHalf = backHalf,
+			});
 		}
 
 		/// <summary>
@@ -1990,6 +2542,20 @@ namespace HalfGripOpenWorld
 					road.Gaps.Add(new Gap { C0 = -1.0, C1 = length + 1.0, L0 = -1.0, L1 = length + 1.0, R0 = -1.0, R1 = length + 1.0 });
 				}
 			}
+		}
+
+		/// <summary>Whether a road's cuts take out its whole length on both edges, so none of it is drawn.</summary>
+		internal static bool CutWhole(Road road)
+		{
+			double length = road.S[road.Count - 1];
+			foreach (Gap g in road.Gaps)
+			{
+				if (Math.Max(g.L0, g.R0) < 0.0 && Math.Min(g.L1, g.R1) > length)
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 
 		/// <summary>How much of a road's length its cuts take out along one edge or the other.</summary>
@@ -2190,6 +2756,7 @@ namespace HalfGripOpenWorld
 		{
 			joints.Clear();
 			Hubs.Clear();
+			Meet();
 			Overlaps();
 			// Road ends by unit cell.
 			Dictionary<long, List<(int r, int end)>> ends = new Dictionary<long, List<(int, int)>>();
@@ -2265,7 +2832,7 @@ namespace HalfGripOpenWorld
 					// other road ending there must be drawn under both (it meets them as at any junction).
 					here.Sort((p, q) => Roads[p.r].Kind != Roads[q.r].Kind ? Roads[p.r].Kind.CompareTo(Roads[q.r].Kind) : p.r.CompareTo(q.r));
 					int bi = -1, bj = -1;
-					double best = JointTurn;
+					double best = here.Count == 2 ? CornerTurn : JointTurn;
 					for (int i = 0; i < here.Count && bi < 0; i++)
 					{
 						for (int j = i + 1; j < here.Count; j++)
@@ -2284,6 +2851,78 @@ namespace HalfGripOpenWorld
 						continue;
 					}
 					Join(here[bi], here[bj], x, z);
+				}
+			}
+		}
+
+		/// <summary>Road ends nearer each other than this (and not one point) are brought to one point (<see cref="Meet"/>).</summary>
+		private const double MeetMost = 8.0;
+
+		/// <summary>How far along a road its end's move to meet another's is eased in (<see cref="Meet"/>).</summary>
+		private const double MeetEase = 40.0;
+
+		/// <summary>
+		/// Road ends a few units apart brought to one point: the smaller road's end (then the later built's) moves to the other's. Two
+		/// routes found to one place by different ways, or a road snapped to the nearest point of another that was later split there,
+		/// ended 1 to 6 apart; the place was then neither a joint nor a hub (their ends must be one point) but a junction of ends, and the
+		/// mouths cut for each other left wedges of ground between (Farm 82, node 480, seven places). Not a course's road, a bridge's end
+		/// or a tunnel's.
+		/// </summary>
+		private static void Meet()
+		{
+			for (int r = 0; r < Roads.Count; r++)
+			{
+				for (int end = 0; end < 2; end++)
+				{
+					Road a = Roads[r];
+					if (a.Kind >= RoadKind.Rally || a.Count < 3)
+					{
+						continue;
+					}
+					int ka = end == 0 ? 0 : a.Count - 1;
+					if (a.Bridge[ka] || Portals.Exists(p => p.Road == r))
+					{
+						continue;
+					}
+					// The road it moves to: the biggest (then the first built) with an end that near, bigger or earlier than this one.
+					int to = -1, tk = -1;
+					foreach (int o in segments.RoadsNear(a.X[ka], a.Z[ka], MeetMost + 1.0))
+					{
+						Road b = Roads[o];
+						if (o == r || b.Kind >= RoadKind.Rally || b.Count < 3 || Unpaved(b.Kind) != Unpaved(a.Kind) || b.Kind > a.Kind || (b.Kind == a.Kind && o > r))
+						{
+							continue;
+						}
+						foreach (int kb in new[] { 0, b.Count - 1 })
+						{
+							double dx = b.X[kb] - a.X[ka], dz = b.Z[kb] - a.Z[ka], d2 = dx * dx + dz * dz;
+							if (d2 > 1e-6 && d2 < MeetMost * MeetMost && (to < 0 || b.Kind < Roads[to].Kind || (b.Kind == Roads[to].Kind && o < to)))
+							{
+								to = o;
+								tk = kb;
+							}
+						}
+					}
+					if (to < 0)
+					{
+						continue;
+					}
+					// The move eased in over the last MeetEase, so the road doesn't kink at its end (a kink stops it joining: Hooked).
+					double mx = Roads[to].X[tk] - a.X[ka], mz = Roads[to].Z[tk] - a.Z[ka], length = a.S[a.Count - 1];
+					for (int i = 0; i < a.Count; i++)
+					{
+						double from = end == 0 ? a.S[i] : length - a.S[i];
+						if (from < MeetEase && !a.Bridge[i])
+						{
+							double w = 1.0 - from / MeetEase;
+							a.X[i] += mx * w;
+							a.Z[i] += mz * w;
+						}
+					}
+					a.X[ka] = Roads[to].X[tk];
+					a.Z[ka] = Roads[to].Z[tk];
+					Lengths(a);
+					segments.Replace(r, a, a);
 				}
 			}
 		}
@@ -2703,7 +3342,7 @@ namespace HalfGripOpenWorld
 		/// <summary>
 		/// Makes a hub of the road ends in <paramref name="here"/> at (x, z) (all within half a unit of it) and any road whose paving
 		/// is on the place: one ending near it is an arm from its end, one passing through two arms. At least three roads must end
-		/// there, and at most one pass through. False: nothing is changed.
+		/// there, or two with one passing through, and at most one pass through. False: nothing is changed.
 		/// </summary>
 		private static bool TryHub(List<(int r, int end)> here, double x, double z)
 		{
@@ -2734,15 +3373,14 @@ namespace HalfGripOpenWorld
 					ends++;
 					continue;
 				}
-				if (at < HubMost + 2.0 * Step || at > length - HubMost - 2.0 * Step)
-				{
-					return false;
-				}
+				// Whether each arm has room for its cut is MakeHub's to say (a farm lane's yard 50 past the place had room enough).
 				found.Add((o, at, 1));
 				found.Add((o, at, -1));
 				through++;
 			}
-			if (ends < 3 || through > 1)
+			// Three ends, or two and a road through (a crossroads of two roads ending at one point on a third: cut for it one by one,
+			// a sliver of ground was left between their mouths, Farm 88).
+			if (ends + 2 * through < 4 && ends < 3 || through > 1)
 			{
 				return false;
 			}
@@ -4010,7 +4648,7 @@ namespace HalfGripOpenWorld
 				}
 				flare = Math.Max(flare, s < g.C0 ? Bell((g.C0 - s) / FlareLength) : s > g.C1 ? Bell((s - g.C1) / FlareLength) : 1.0);
 			}
-			double half = road.Half;
+			double half = road.Half + WideAt(road, s) * 0.5;
 			if (road.Taper0 > 0.0)
 			{
 				half += (road.Taper0 - road.Half) * (1.0 - Noise.Step(0.0, TaperLength, s));
@@ -4020,6 +4658,35 @@ namespace HalfGripOpenWorld
 				half += (road.Taper1 - road.Half) * (1.0 - Noise.Step(0.0, TaperLength, road.S[road.Count - 1] - s));
 			}
 			return (half + Math.Min(Flare, road.Half * 0.5) * flare) * Fade(road, s);
+		}
+
+		/// <summary>
+		/// How much wider than its own the road is at distance <paramref name="s"/> along it for a left-turn bay (<see cref="TurnBays"/>):
+		/// a lane over its widened stretch, eased in and out over the tapers; 0 on every other road.
+		/// </summary>
+		internal static double WideAt(Road road, double s)
+		{
+			if (road.Wide <= 0.0 || s <= road.WideA0 || s >= road.WideB1)
+			{
+				return 0.0;
+			}
+			if (s < road.WideA1)
+			{
+				return road.Wide * Noise.Step(road.WideA0, road.WideA1, s);
+			}
+			return s > road.WideB0 ? road.Wide * (1.0 - Noise.Step(road.WideB0, road.WideB1, s)) : road.Wide;
+		}
+
+		/// <summary>Half the road's paved width at distance <paramref name="s"/> along it: its own and a bay's widening (no mouth's flare).</summary>
+		internal static double Widened(Road road, double s)
+		{
+			return road.Half + WideAt(road, s) * 0.5;
+		}
+
+		/// <summary>The same at fraction <paramref name="t"/> of piece <paramref name="k"/>.</summary>
+		internal static double Widened(Road road, int k, double t)
+		{
+			return road.Wide <= 0.0 ? road.Half : road.Half + WideAt(road, road.S[k] + (road.S[k + 1] - road.S[k]) * t) * 0.5;
 		}
 
 		/// <summary>The flare's shape: full at the other road's edge, curving in to nothing (a kerb's radius, roughly).</summary>
@@ -4435,7 +5102,7 @@ namespace HalfGripOpenWorld
 							}
 						}
 						tried++;
-						Road made = Walk(rng, x, z, road.Y[i], ahead, dist * 1.6 + 60.0, null, road.Kind, r, 0.12, tx, tz, smallest);
+						Road made = Walk(rng, x, z, road.Y[i], ahead, dist * 1.6 + 60.0, null, road.Kind, r, 0.12, tx, tz, smallest, lane ? ThroughShortest : 50.0);
 						if (made != null)
 						{
 							made.Name = lane ? road.Name + " on" : made.Name;
@@ -4464,6 +5131,12 @@ namespace HalfGripOpenWorld
 				}
 			}
 		}
+
+		/// <summary>
+		/// The shortest through way a lane is given. One from a farmyard that met the farm's links a few dozen units on (47 to 61 units)
+		/// only closed a little triangle of grass beside them, its lanes laid along theirs.
+		/// </summary>
+		private const double ThroughShortest = 120.0;
 
 		/// <summary>A through way's target is within 70 degrees of the way the road was going (the cosine).</summary>
 		private const double ThroughAhead = 0.342;
@@ -4533,7 +5206,7 @@ namespace HalfGripOpenWorld
 		/// farm track in its way), never turns back on itself (it gives up past <see cref="WalkTurn"/>: it hooked round to a road beside
 		/// its own end, which the owner found daft), and is kept only if it ends on a road of class <paramref name="smallest"/> or bigger.
 		/// </summary>
-		private static Road Walk(Rng rng, double x, double z, double y, double angle, double length, Places.Place place, RoadKind kind, int from, double wander, double tx = double.NaN, double tz = double.NaN, RoadKind smallest = RoadKind.Path)
+		private static Road Walk(Rng rng, double x, double z, double y, double angle, double length, Places.Place place, RoadKind kind, int from, double wander, double tx = double.NaN, double tz = double.NaN, RoadKind smallest = RoadKind.Path, double shortest = 50.0)
 		{
 			bool steered = !double.IsNaN(tx);
 			const double seg = 30.0;
@@ -4644,7 +5317,7 @@ namespace HalfGripOpenWorld
 				return null;
 			}
 			Road road = Make(kind, kind == RoadKind.Track ? "Track" : kind == RoadKind.Drive ? "Drive" : kind == RoadKind.Path ? "Footpath" : (place != null ? place.Name + " street" : "Street"), Lines.Resample(Rounded(pts), Step));
-			if (road.S[road.Count - 1] < 50.0)
+			if (road.S[road.Count - 1] < shortest)
 			{
 				return null;
 			}
@@ -4788,8 +5461,8 @@ namespace HalfGripOpenWorld
 				trunk.Over[k] = false;
 			}
 			Hold(trunk, Classes[0].Grade, 0, trunk.Count - 1);
-			// Right of the direction of travel: (dz, -dx). The inner lane's centre is the median (5) plus its shoulder (2) plus half a lane.
-			const double lane = 5.0 + 2.0 + 5.5;
+			// Right of the direction of travel: (dz, -dx), in the middle of the inner lane.
+			const double lane = TrunkLanes.InnerMid;
 			SpawnX = trunk.X[i] + SpawnDirZ * lane;
 			SpawnZ = trunk.Z[i] - SpawnDirX * lane;
 			SpawnY = level;
@@ -5442,7 +6115,7 @@ namespace HalfGripOpenWorld
 							Road road = Roads[(int)(item >> 32)];
 							int k = (int)(uint)item;
 							Lines.Project(road.X, road.Z, k, x, z, out double t, out double d);
-							double inside = d - road.Half - margin;
+							double inside = d - Widened(road, k, t) - margin;
 							if (inside < 0.0 && ((int)road.Kind < bestKind || ((int)road.Kind == bestKind && inside < best)))
 							{
 								best = inside;
@@ -5480,7 +6153,8 @@ namespace HalfGripOpenWorld
 						{
 							int r = (int)(item >> 32);
 							Road road = Roads[r];
-							if (r == skip || road.Kind > kind || (road.Kind == kind && r >= before) || Unpaved(road.Kind) || Joined(skip, r, x, z))
+							bool over = road.Kind < kind || (road.Kind == kind && r < before);
+							if (r == skip || Unpaved(road.Kind) || road.Kind >= RoadKind.Rally || Joined(skip, r, x, z))
 							{
 								continue;
 							}
@@ -5489,7 +6163,16 @@ namespace HalfGripOpenWorld
 							{
 								continue;
 							}
-							double inside = d - (road.Half - inset);
+							// At a T the road carrying on is drawn over the one ending on it, whichever is the bigger.
+							if (skip >= 0 && Tee(road, k, t, skip, x, z, out bool ends))
+							{
+								over = !ends;
+							}
+							if (!over)
+							{
+								continue;
+							}
+							double inside = d - (Widened(road, k, t) - inset);
 							if (inside < 0.0 && ((int)road.Kind < bestKind || ((int)road.Kind == bestKind && inside < best)))
 							{
 								best = inside;
@@ -5501,6 +6184,44 @@ namespace HalfGripOpenWorld
 					}
 				}
 				return found;
+			}
+
+			/// <summary>
+			/// Whether (x, z), on road <paramref name="road"/>'s piece k at t and part of road <paramref name="skip"/>, is at a T between
+			/// the two: one of them ends there on the other, which carries on well past it both ways. <paramref name="ends"/>: it is
+			/// <paramref name="road"/> that ends. A street ending on a back lane cut the lane across its whole width under the street's
+			/// end, which covers only the half past the lane's middle: a strip of ground across the lane (Westhaven, node 172). Not the
+			/// trunk, which is never cut for a road ending on it and never ends on one but at a tunnel.
+			/// </summary>
+			internal static bool TeeAt(Road road, int k, double t, int skip, double x, double z, out bool ends)
+			{
+				return Tee(road, k, t, skip, x, z, out ends);
+			}
+
+			private static bool Tee(Road road, int k, double t, int skip, double x, double z, out bool ends)
+			{
+				ends = false;
+				Road own = Roads[skip];
+				if (road.Kind == RoadKind.Trunk || own.Kind == RoadKind.Trunk || own.Kind >= RoadKind.Rally || Unpaved(own.Kind))
+				{
+					return false;
+				}
+				double s = road.S[k] + (road.S[k + 1] - road.S[k]) * t, length = road.S[road.Count - 1];
+				double roadEnd = Math.Min(s, length - s);
+				double ownEnd = double.MaxValue;
+				foreach (int e in new[] { 0, own.Count - 1 })
+				{
+					double dx = own.X[e] - x, dz = own.Z[e] - z;
+					ownEnd = Math.Min(ownEnd, Math.Sqrt(dx * dx + dz * dz));
+				}
+				// One ends within the other's width of the place, the other carries on past it by well more than that.
+				double near = Math.Max(road.Half, own.Half) + Flare + 4.0, far = near + 20.0;
+				if (roadEnd < near && ownEnd > far)
+				{
+					ends = true;
+					return true;
+				}
+				return ownEnd < near && roadEnd > far;
 			}
 
 			/// <summary>The nearest point of road <paramref name="r"/> to (x, z) within <paramref name="reach"/>: its distance, and its segment and fraction along it.</summary>

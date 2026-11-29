@@ -10,12 +10,12 @@ namespace HalfGripOpenWorld
 	/// filling stations, the market places, the courses' yards, the edges of the map where roads leave it) and where each one's cars park.
 	///
 	/// Built once after the layout, with plain arithmetic and ties broken by index, under the same rules as <see cref="Network"/>, so every
-	/// machine gets the same households and the same graph. No Unity types: <c>tools/trafficview</c> builds and checks it.
-	/// Each race's day of trips and the cars driving them come next (docs/TRAFFIC_HANDOFF.md).
+	/// machine gets the same households and the same graph. No Unity types: <c>tools/trafficsim</c> builds and checks it.
+	/// Each race's plans for every car (its day's stops and the drives between them) are <see cref="Schedules"/>.
 	/// </summary>
 	internal static class Traffic
 	{
-		// ---- real-world figures (see docs/PLAN.md, "Traffic: what the studies say") -------------------------------------------
+		// ---- real-world figures (see docs/research/TRAFFIC_STUDIES.md) -------------------------------------------
 
 		/// <summary>Game units in a mile an hour: 0.44704 m/s at 3.3 units a metre.</summary>
 		internal const double Mph = 0.44704 * 3.3;
@@ -27,7 +27,15 @@ namespace HalfGripOpenWorld
 		/// The share of a day a household has a car moving: 1.89 drivers driving 59 minutes each of 1,440 (NHTS 2017, Tables 30 and
 		/// p. 9). Kept to this share, the roads are as busy as Pennsylvania's counters say; it sets how many trips each day holds.
 		/// </summary>
-		internal const double DrivingShare = 1.89 * 59.0 / 1440.0;
+		internal const double DrivingShare = 1.89 * 59.0 / 1440.0 * TrafficAmount;
+
+		/// <summary>
+		/// How much of the survey's local traffic is on the roads: half (the owner, 2026-11-26: "use less cars until you can figure this
+		/// out"). The physics cars near the player keep meeting and getting stuck at busy junctions; fewer cars driving, fewer meetings.
+		/// Through traffic on the highway is not cut. Changes the day: everyone in a room needs the same build. Back to 1 once the
+		/// junctions are right.
+		/// </summary>
+		internal const double TrafficAmount = 0.5;
 
 		/// <summary>A car's length and width (the game's enemy cars are about 14 by 5.4).</summary>
 		internal const double CarLength = 14.0;
@@ -65,10 +73,13 @@ namespace HalfGripOpenWorld
 
 		private static readonly Dictionary<long, List<int>> nodeCells = new Dictionary<long, List<int>>();
 
-		/// <summary>The roads cars drive: every road but the footpaths, the farm tracks and the courses themselves.</summary>
+		/// <summary>
+		/// The roads cars drive: every road but the footpaths, the farm tracks, the courses themselves and a road cut out whole (a short
+		/// street lying along a main road, which is never drawn: driven, its lanes ran off the paving beside the road it lies along).
+		/// </summary>
 		internal static bool Driven(Network.Road road)
 		{
-			return road.Count >= 2 && (road.Kind <= RoadKind.Lane || road.Kind == RoadKind.Drive);
+			return road.Count >= 2 && (road.Kind <= RoadKind.Lane || road.Kind == RoadKind.Drive) && !Network.CutWhole(road);
 		}
 
 		/// <summary>The legal speed on a road at a point (units a second): Pennsylvania's limits, lower inside a town or village.</summary>
@@ -92,8 +103,8 @@ namespace HalfGripOpenWorld
 		{
 			if (road.Kind == RoadKind.Trunk)
 			{
-				// The median (5), its shoulder (2), the inner lane (11) and half the outer.
-				return 5.0 + 2.0 + 11.0 + 5.5;
+				// The middle of the outer lane: the median, its shoulder, the inner lane and half the outer (TrunkLanes' cross-section).
+				return TrunkLanes.OuterMid;
 			}
 			if (road.Kind == RoadKind.Drive)
 			{
@@ -365,11 +376,102 @@ namespace HalfGripOpenWorld
 					Nodes[n] = node;
 				}
 			}
+			for (int n = 0; n < Nodes.Count; n++)
+			{
+				ObliqueBox(n);
+			}
+		}
+
+		/// <summary>The most a junction's box is widened for a road meeting another at a slant.</summary>
+		private const double BoxMost = 75.0;
+
+		/// <summary>How far a car waiting at a box's edge, in its lane, keeps off another road's paving (about half a car's width).</summary>
+		internal const double StopClear = 2.7;
+
+		/// <summary>
+		/// Widens node <paramref name="n"/>'s box so a car waiting at its edge on any arm, in its lane coming in, is off every other road's
+		/// paving: a road meeting the trunk at a slant is on its paving well past its half width and a little (enough only where roads meet
+		/// square), and cars waited in the highway's lanes. Worked out from the roads themselves (they curve near a junction): each arm
+		/// stepped back a unit at a time until clear of the other roads' lines by their half widths and <see cref="StopClear"/>.
+		/// </summary>
+		private static void ObliqueBox(int n)
+		{
+			List<int> links = Links[n];
+			if (links.Count < 3)
+			{
+				return;
+			}
+			Node node = Nodes[n];
+			double box = node.Box;
+			foreach (int ei in links)
+			{
+				Edge e = Edges[ei];
+				Network.Road road = Network.Roads[e.Road];
+				double sign = e.A == n ? -1.0 : 1.0;
+				double d = node.Box;
+				while (d < BoxMost && d < e.Length - 1.0)
+				{
+					double s = e.A == n ? e.Sa + d : e.Sb - d;
+					// (The lane's own place: where the road is widened for a bay the lane is out a little further, which would push the
+					// whole junction's box back by the bay's own length.)
+					double off = LaneOffset(road);
+					At(road, s, out double x, out double z, out double _);
+					Heading(road, s, out double hx, out double hz);
+					x += hz * sign * off;
+					z -= hx * sign * off;
+					if (ClearOfOthers(n, e.Road, x, z))
+					{
+						break;
+					}
+					d += 1.0;
+				}
+				box = Math.Max(box, Math.Min(d, BoxMost));
+			}
+			node.Box = box;
+			Nodes[n] = node;
+		}
+
+		/// <summary>Whether point (x, z) is off the paving (by <see cref="StopClear"/>) of every road at node <paramref name="n"/> but <paramref name="road"/>.</summary>
+		internal static bool ClearOfOthers(int n, int road, double x, double z)
+		{
+			foreach (int ej in Links[n])
+			{
+				Edge f = Edges[ej];
+				if (f.Road == road)
+				{
+					continue;
+				}
+				Network.Road other = Network.Roads[f.Road];
+				double sNode = f.A == n ? f.Sa : f.Sb, lo = Math.Max(0.0, sNode - 150.0), hi = Math.Min(other.S[other.Count - 1], sNode + 150.0);
+				for (double q = lo; q <= hi; q += 2.0)
+				{
+					// (Its own width, not a bay's widening: the box is the whole junction's, so a side road meeting a road widened for a bay
+					// at a slant pushed every way in's stop line back, 29 against 23 at Kingsbridge's node 6, and the junction held each car
+					// longer. A car waiting there stands a little onto the widened shoulder, clear of the lane.)
+					double need = other.Half + StopClear;
+					At(other, q, out double ox, out double oz, out double _);
+					if ((ox - x) * (ox - x) + (oz - z) * (oz - z) < need * need)
+					{
+						return false;
+					}
+				}
+			}
+			return true;
 		}
 
 		/// <summary>Per node, which connected part of the graph it is in; the biggest part (by length of road) is <see cref="MainPart"/>.</summary>
 		internal static int[] Part;
 		internal static int MainPart;
+		/// <summary>Towns and villages with a high street, offices or church but no car park to park at (the meshcheck and trafficsim fail on any).</summary>
+		internal static int Unparked;
+		/// <summary>Households whose home is their residents' bays in a car park (for the log).</summary>
+		internal static int Residents;
+		/// <summary>How far from its door a household's residents' bays may be (about 150 m).</summary>
+		private const double ResidentsReach = 500.0;
+		/// <summary>Cars the households would own but have nowhere to stand at home, so are not kept (for the log).</summary>
+		internal static int NoRoom;
+		/// <summary>Per household, the cars not kept for want of room at home (for trafficsim).</summary>
+		internal static readonly Dictionary<int, int> NotKept = new Dictionary<int, int>();
 		/// <summary>Households and places left out because their road is not joined to the main part.</summary>
 		internal static int CutOff;
 
@@ -522,6 +624,8 @@ namespace HalfGripOpenWorld
 			public int Workers;
 			/// <summary>The place it belongs to (null out in the country) and its index in <see cref="Places.All"/>.</summary>
 			public int Place = -1;
+			/// <summary>The car park (its lot in <see cref="Town.Lots"/>) whose residents' bays its cars stand in, its cars not all fitting at its door (its home is there); -1 none.</summary>
+			public int Lot = -1;
 			public ulong Hash;
 		}
 
@@ -551,7 +655,7 @@ namespace HalfGripOpenWorld
 			/// <summary>How strongly it draws each purpose's trips (<see cref="Purpose"/>).</summary>
 			public double Work, Shop, Errand, Social;
 			public string Name;
-			/// <summary>Its lot in <see cref="Town.Lots"/> (-1: parked at the kerb, or a road out): where its cars park (<see cref="TrafficParking"/>).</summary>
+			/// <summary>Its lot in <see cref="Town.Lots"/> (-1: parked at the kerb, or a road out): where its cars park.</summary>
 			public int Lot = -1;
 		}
 
@@ -594,6 +698,65 @@ namespace HalfGripOpenWorld
 					// A household or place on a road cut off from the rest (a town street joined to nothing but footpaths) has no way
 					// anywhere: left out, so every trip has a route.
 					CutOff = Households.RemoveAll(h => !OnMain(h.Home.Edge)) + Destinations.RemoveAll(d => !OnMain(d.At.Edge));
+					// A household whose cars don't all fit at its door (a terrace on a main road, a street full end to end) has residents' bays
+					// in the nearest car park with room, within about 150 m: its home is there.
+					int[] left = new int[Town.Lots.Count];
+					for (int li = 0; li < Town.Lots.Count; li++)
+					{
+						Town.Lot lot = Town.Lots[li];
+						left[li] = lot.Kind == LotKind.CarPark ? Math.Min(lot.Residents, TrafficParking.Usable(lot) - 4) : 0;
+					}
+					for (int h = 0; h < Households.Count; h++)
+					{
+						Household hh = Households[h];
+						if (TrafficParking.Room(h) >= hh.Cars)
+						{
+							continue;
+						}
+						int best = -1;
+						double bestD = ResidentsReach * ResidentsReach;
+						for (int li = 0; li < Town.Lots.Count; li++)
+						{
+							Town.Lot lot = Town.Lots[li];
+							double dx = lot.X - hh.Home.X, dz = lot.Z - hh.Home.Z, d = dx * dx + dz * dz;
+							if (left[li] >= hh.Cars && d < bestD && LotAnchor(lot, out Anchor a) && OnMain(a.Edge))
+							{
+								best = li;
+								bestD = d;
+							}
+						}
+						if (best >= 0 && LotAnchor(Town.Lots[best], out Anchor at))
+						{
+							left[best] -= hh.Cars;
+							hh.Home = at;
+							hh.Lot = best;
+							Residents++;
+						}
+					}
+					// Their homes' spaces worked out again with them in their car parks (the kerbs they would have taken are left to others).
+					TrafficParking.ResetHomes();
+					// A household keeps only the cars it has somewhere to stand at home (TrafficParking.Homes: on its own ground, at the kerb
+					// near its door, or its residents' bays): a car with no space would come out of nothing as it sets off and vanish as it
+					// comes home.
+					for (int h = 0; h < Households.Count; h++)
+					{
+						int room = TrafficParking.Room(h);
+						if (room < Households[h].Cars)
+						{
+							NoRoom += Households[h].Cars - room;
+							NotKept[h] = Households[h].Cars - room;
+							Households[h].Cars = room;
+							Households[h].Workers = Math.Min(Households[h].Workers, Math.Max(room, 1));
+						}
+					}
+					// A car park parks for the public what its residents' bays leave.
+					foreach (Destination d in Destinations)
+					{
+						if (d.Lot >= 0 && Town.Lots[d.Lot].Kind == LotKind.CarPark)
+						{
+							d.Spaces = Math.Max(1, TrafficParking.Usable(Town.Lots[d.Lot]) - TrafficParking.Reserved(d.Lot));
+						}
+					}
 					BuildMs = watch.Elapsed.TotalMilliseconds;
 					int cars = 0;
 					foreach (Household h in Households)
@@ -601,7 +764,7 @@ namespace HalfGripOpenWorld
 						cars += h.Cars;
 					}
 					Report = Nodes.Count + " junctions, " + Edges.Count + " stretches of road, " + Households.Count + " households with " + cars + " cars, "
-						+ Destinations.Count + " places that draw trips (" + CutOff + " left out on roads cut off from the rest); " + BuildMs.ToString("0") + " ms";
+						+ Destinations.Count + " places that draw trips (" + CutOff + " left out on roads cut off from the rest); " + NoRoom + " cars not kept for want of room at home, " + Residents + " households in their car parks' residents' bays, " + Unparked + " places with no car park; " + BuildMs.ToString("0") + " ms";
 					built = true;
 				}
 			}
@@ -760,7 +923,10 @@ namespace HalfGripOpenWorld
 
 		/// <summary>
 		/// The places that draw trips, with how many cars each parks and how strongly it draws each purpose. Jobs: about one for every
-		/// household in the offices, shops and yards, and a share at the map's edges (most country people work in a town beyond it).
+		/// household in the offices, shops and yards, and a share at the map's edges (most country people work in a town beyond it). Every
+		/// place's cars park on a lot: its own (a shop's bays, a workshop's yard...), or for a high street, the main town's offices and a
+		/// village church, the place's car parks (<see cref="Town.CarParks"/>), which take their draw between them by their bays. A lot
+		/// parks as many cars as it has spaces drawn (<see cref="TrafficParking.Usable"/>), so the meso's count is what the game can show.
 		/// </summary>
 		private static void Draws()
 		{
@@ -768,16 +934,15 @@ namespace HalfGripOpenWorld
 			for (int li = 0; li < Town.Lots.Count; li++)
 			{
 				Town.Lot lot = Town.Lots[li];
-				if (!LotAnchor(lot, out Anchor a))
+				if (lot.Kind == LotKind.CarPark || !LotAnchor(lot, out Anchor a))
 				{
 					continue;
 				}
-				Destination d = new Destination { At = a, Name = lot.Place, Lot = li };
+				Destination d = new Destination { At = a, Name = lot.Place, Lot = li, Spaces = TrafficParking.Usable(lot) };
 				switch (lot.Kind)
 				{
 					case LotKind.Retail:
 						d.Kind = DestinationKind.Retail;
-						d.Spaces = 80;
 						d.Work = 60.0;
 						d.Shop = 120.0;
 						d.Errand = 30.0;
@@ -785,27 +950,23 @@ namespace HalfGripOpenWorld
 						break;
 					case LotKind.Shop:
 						d.Kind = DestinationKind.Shop;
-						d.Spaces = 8;
 						d.Work = 4.0;
 						d.Shop = 8.0;
 						d.Errand = 8.0;
 						break;
 					case LotKind.Workshop:
 						d.Kind = DestinationKind.Workshop;
-						d.Spaces = 8;
 						d.Work = 8.0;
 						d.Errand = 5.0;
 						break;
 					case LotKind.Garage:
 						d.Kind = DestinationKind.Filling;
-						d.Spaces = 4;
 						d.Work = 3.0;
 						d.Shop = 4.0;
 						d.Errand = 10.0;
 						break;
 					case LotKind.Market:
 						d.Kind = DestinationKind.Market;
-						d.Spaces = 12;
 						d.Work = 10.0;
 						d.Shop = 20.0;
 						d.Errand = 15.0;
@@ -814,17 +975,25 @@ namespace HalfGripOpenWorld
 					case LotKind.Service:
 					case LotKind.Paddock:
 						d.Kind = DestinationKind.Course;
-						d.Spaces = 12;
 						d.Work = 3.0;
 						d.Social = 15.0;
 						break;
 					default:
 						continue;
 				}
-				Destinations.Add(d);
+				if (d.Spaces > 0)
+				{
+					Destinations.Add(d);
+				}
 			}
-			// The offices: each glass tower in the main town's centre, parking at the kerb in front (about 200 jobs a tower would need a
-			// multi-storey; the kerb and the town's other spaces stand in for it).
+			// What each town's and village's high street (each shop with rooms over it), offices (each glass tower in the main town's centre)
+			// and church draw, summed by place.
+			Dictionary<string, (double work, double shop, double errand, double social, bool offices)> draw = new Dictionary<string, (double, double, double, double, bool)>();
+			void Add(string place, double work, double shop, double errand, double social, bool offices)
+			{
+				draw.TryGetValue(place, out var was);
+				draw[place] = (was.work + work, was.shop + shop, was.errand + errand, was.social + social, was.offices || offices);
+			}
 			List<Plots.Plot> plots = new List<Plots.Plot>();
 			for (int r = 0; r < Network.Roads.Count; r++)
 			{
@@ -843,20 +1012,17 @@ namespace HalfGripOpenWorld
 						{
 							continue;
 						}
-						double s = p.K * p.Spacing;
-						int e = EdgeAt(r, s);
-						if (e < 0 || (p.High && !Plots.Fits(p)))
+						if (EdgeAt(r, p.K * p.Spacing) < 0 || (p.High && !Plots.Fits(p)))
 						{
 							continue;
 						}
-						Anchor a = new Anchor { Edge = e, S = s, Side = p.Side, X = p.Px + p.Nx * (road.Half - 3.5), Z = p.Pz + p.Nz * (road.Half - 3.5) };
 						if (p.Towers)
 						{
-							Destinations.Add(new Destination { Kind = DestinationKind.Offices, At = a, Spaces = 10, Work = 40.0, Errand = 4.0, Name = p.Place.Name });
+							Add(p.Place.Name, 40.0, 0.0, 4.0, 0.0, true);
 						}
 						else
 						{
-							Destinations.Add(new Destination { Kind = DestinationKind.HighStreet, At = a, Spaces = 2, Work = 2.0, Shop = 3.0, Errand = 3.0, Social = 1.0, Name = p.Place.Name });
+							Add(p.Place.Name, 2.0, 3.0, 3.0, 1.0, false);
 						}
 					}
 				}
@@ -864,10 +1030,47 @@ namespace HalfGripOpenWorld
 			// The village churches: social on a Sunday (and a little through the week).
 			foreach (Places.Place p in Places.All)
 			{
-				if (p.Kind == PlaceKind.Village && Nearest(p.X, p.Z, p.Radius * 0.5, k => k <= RoadKind.Street, out int e, out double s))
+				if (p.Kind == PlaceKind.Village)
 				{
-					At(Network.Roads[Edges[e].Road], s, out double x, out double z, out double _);
-					Destinations.Add(new Destination { Kind = DestinationKind.Church, At = new Anchor { Edge = e, S = s, Side = 1, X = x, Z = z }, Spaces = 10, Social = 4.0, Errand = 1.0, Name = p.Name });
+					Add(p.Name, 0.0, 0.0, 1.0, 4.0, false);
+				}
+			}
+			// Each place's draw given to its car parks by their bays.
+			foreach (Places.Place p in Places.All)
+			{
+				if (!draw.TryGetValue(p.Name, out var dr))
+				{
+					continue;
+				}
+				List<(int lot, Anchor at, int spaces)> parks = new List<(int, Anchor, int)>();
+				int total = 0;
+				for (int li = 0; li < Town.Lots.Count; li++)
+				{
+					Town.Lot lot = Town.Lots[li];
+					if (lot.Kind != LotKind.CarPark || lot.Place != p.Name || !LotAnchor(lot, out Anchor a) || !OnMain(a.Edge))
+					{
+						continue;
+					}
+					int spaces = TrafficParking.Usable(lot);
+					if (spaces > 0)
+					{
+						parks.Add((li, a, spaces));
+						total += spaces;
+					}
+				}
+				if (total == 0)
+				{
+					Unparked++;
+					continue;
+				}
+				foreach ((int lot, Anchor at, int spaces) in parks)
+				{
+					double share = spaces / (double)total;
+					Destinations.Add(new Destination
+					{
+						Kind = dr.offices ? DestinationKind.Offices : DestinationKind.HighStreet, At = at, Lot = lot, Spaces = spaces, Name = p.Name,
+						Work = dr.work * share, Shop = dr.shop * share, Errand = dr.errand * share, Social = dr.social * share,
+					});
 				}
 			}
 			// The roads leaving the map: work and shops beyond (a share of each purpose), and every through trip's ends.
@@ -988,6 +1191,110 @@ namespace HalfGripOpenWorld
 				at = prev;
 			}
 			route.Add((from.Edge, at == e0.B ? 1 : -1));
+			route.Reverse();
+			return true;
+		}
+
+		/// <summary>
+		/// What <see cref="RouteTimed"/> adds for a turn: seconds lost at node <paramref name="node"/> coming in on its link
+		/// <paramref name="inLink"/> and leaving on <paramref name="outLink"/> (indices in <see cref="Links"/>), reaching it at day time
+		/// <paramref name="t"/>.
+		/// </summary>
+		internal delegate double TurnDelay(int node, int inLink, int outLink, double t);
+
+		/// <summary>
+		/// As <see cref="Route"/>, but the cost also counts what is lost at each junction, by the movement through it (the way in and the way
+		/// out) and the time the car gets there (<paramref name="t0"/> when it sets off, plus the cost so far): a driver who knows the queues
+		/// at that hour. Dijkstra over the edges arrived along (a turn's cost needs the way in), ties by index. <paramref name="cost"/> and
+		/// <paramref name="via"/> are two per edge, MaxValue and -1 outside <paramref name="touched"/>.
+		/// </summary>
+		internal static bool RouteTimed(Anchor from, Anchor to, double t0, TurnDelay delay, List<(int edge, int dir)> route, Heap heap, double[] cost, int[] via, List<int> touched)
+		{
+			route.Clear();
+			Edge e0 = Edges[from.Edge], e1 = Edges[to.Edge];
+			if (from.Edge == to.Edge)
+			{
+				route.Add((from.Edge, to.S >= from.S ? 1 : -1));
+				return true;
+			}
+			foreach (int st in touched)
+			{
+				cost[st] = double.MaxValue;
+				via[st] = -1;
+			}
+			touched.Clear();
+			heap.Clear();
+			// A state: edge e driven the way d to its far end (2e driven A to B, 2e + 1 driven B to A).
+			void Reach(int st, double c, int from)
+			{
+				if (c < cost[st])
+				{
+					if (cost[st] == double.MaxValue)
+					{
+						touched.Add(st);
+					}
+					cost[st] = c;
+					via[st] = from;
+					heap.Push(c, st);
+				}
+			}
+			double speed0 = e0.Length / Math.Max(1e-6, e0.Time);
+			Reach(2 * from.Edge + 1, (from.S - e0.Sa) / speed0, -2);
+			Reach(2 * from.Edge, (e0.Sb - from.S) / speed0, -2);
+			double speed1 = e1.Length / Math.Max(1e-6, e1.Time);
+			double best = double.MaxValue;
+			int bestState = -1;
+			while (heap.Count > 0)
+			{
+				int st = heap.Pop(out double c);
+				if (c > cost[st])
+				{
+					continue;
+				}
+				if (c >= best)
+				{
+					break;
+				}
+				int ein = st >> 1;
+				Edge inEdge = Edges[ein];
+				int u = (st & 1) == 0 ? inEdge.B : inEdge.A;
+				List<int> links = Links[u];
+				int inLink = links.IndexOf(ein);
+				for (int j = 0; j < links.Count; j++)
+				{
+					int e = links[j];
+					if (e == ein)
+					{
+						continue;
+					}
+					double d = delay(u, inLink, j, t0 + c);
+					if (e == to.Edge)
+					{
+						double inner = u == e1.A ? (to.S - e1.Sa) / speed1 : (e1.Sb - to.S) / speed1;
+						if (c + d + inner < best)
+						{
+							best = c + d + inner;
+							bestState = st;
+						}
+						continue;
+					}
+					Edge edge = Edges[e];
+					Reach(edge.A == u ? 2 * e : 2 * e + 1, c + d + edge.Time, st);
+				}
+			}
+			if (bestState < 0)
+			{
+				return false;
+			}
+			{
+				Edge last = Edges[bestState >> 1];
+				int end = (bestState & 1) == 0 ? last.B : last.A;
+				route.Add((to.Edge, end == e1.A ? 1 : -1));
+			}
+			for (int st = bestState; st >= 0; st = via[st])
+			{
+				route.Add((st >> 1, (st & 1) == 0 ? 1 : -1));
+			}
 			route.Reverse();
 			return true;
 		}

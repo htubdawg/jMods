@@ -121,7 +121,7 @@ namespace HalfGripOpenWorld
 			Network.Ensure();
 			Mod.Log.LogInfo("World layout: " + Rivers.All.Count + " rivers, " + Rivers.LakeCount + " lakes, " + Places.All.Count + " towns, villages and farms, " + Network.Roads.Count + " roads (" + Network.LinkCount + " back road links), " + Network.BuildMs.ToString("0") + " ms");
 			Mod.Log.LogInfo("Courses: " + Circuit.Report + "; " + Rally.Report + "; " + HillClimb.Report);
-			Mod.Log.LogInfo("Road signs: " + Signs.NameSigns + " place-name signs, " + Signs.Fingerposts + " fingerposts with " + Signs.Fingers + " fingers, lettering " + Signs.AtlasW + " x " + Signs.AtlasH + "; " + Signs.Report);
+			Mod.Log.LogInfo("Road signs: " + Signs.NameSigns + " place-name signs, " + Signs.Fingerposts + " fingerposts with " + Signs.Fingers + " fingers, green boards for the lights at " + Signs.Overheads.Count + " junctions, lettering " + Signs.AtlasW + " x " + Signs.AtlasH + "; " + Signs.Report);
 
 			// The scene's 0,0 is put at the spawn, so the start is as precise as anywhere else.
 			Origin.Reset(true);
@@ -165,8 +165,10 @@ namespace HalfGripOpenWorld
 			root.AddComponent<Sky>().Setup(tm, paved.ToArray(), unpaved.ToArray());
 			// The deer, drawn from the race's seed as the sky is (placed on a worker; seen once they are).
 			root.AddComponent<Deer>().Setup(tm, lit);
-			// The traffic, from the race's seed too (its day made on a worker; drawn once it is).
+			// The traffic, from the race's seed too (its plans made on a worker; simulated and drawn once they are).
 			root.AddComponent<TrafficCars>().Setup(tm);
+			// The traffic lights, each on its fixed-time plan from the race clock (laid out on a worker; built once they are).
+			root.AddComponent<SignalHeads>().Setup(tm, lit, assets);
 
 			PlaceGrid(tm, env, out Vector3 forward);
 			assets.Add(Tunnels(lit, roads[RoadMesh.Concrete]));

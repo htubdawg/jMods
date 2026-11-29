@@ -321,6 +321,12 @@ namespace HalfGripOpenWorld
 				{
 					continue;
 				}
+				if (sign.Hidden)
+				{
+					// At a junction with lights: on the mast arms instead, its ground kept clear.
+					data.Footprints.Add((sign.X, sign.Z, sign.Radius));
+					continue;
+				}
 				float foot = (float)WorldGen.Height(sign.X, sign.Z);
 				Signs.Face post = sign.Finger ? Signs.WhitePatch : Signs.GreyPatch;
 				foreach (Signs.Post p in sign.Posts)
@@ -516,7 +522,9 @@ namespace HalfGripOpenWorld
 				double dx = p.Dx, dz = p.Dz;
 				if (p.Towers)
 				{
-					Tower(b, data, r, p.Px, p.Pz, dx * side, dz * side, p.Nx, p.Nz, road.Half, p.From, h);
+					// Back from the paving's edge all along its front (a road widened for a bay widens under a tower's 40 or so).
+					double at = p.K * p.Spacing, half = Math.Max(Network.Widened(road, at), Math.Max(Network.Widened(road, at - 25.0), Network.Widened(road, at + 25.0)));
+					Tower(b, data, r, p.Px, p.Pz, dx * side, dz * side, p.Nx, p.Nz, half, p.From, h);
 					continue;
 				}
 				bool terrace = p.Terrace, high = p.High, village = p.Village, thatched = p.Thatched;
@@ -915,6 +923,27 @@ namespace HalfGripOpenWorld
 						Block(b, lot, u + 12.0, lot.D - 13.0, 7.5, 20.0, 1.6f, Metal, Flat);
 						Town.World(lot, u + 6.0, lot.D - 14.0, out double vx, out double vz);
 						data.Footprints.Add((vx, vz, 14.0));
+					}
+					b.Apron(lot, Asphalt);
+					b.Kerb(lot);
+					return;
+				}
+				case LotKind.CarPark:
+				{
+					// A strip along the front off the road, then each aisle running back with its column of bays either side (their back
+					// lines at the columns' outer edges), and a strip along the back and the sides.
+					Town.CarParkRows(lot, out int aisles, out int per);
+					double front = Town.CarParkFront, end = front + per * BayWidth, len = Town.CarParkBayLength;
+					Surface(b, lot, -half, half, 0.0, front, Asphalt);
+					Surface(b, lot, -half, half, end, lot.D, Asphalt);
+					Surface(b, lot, -half, Town.CarParkAisleU(lot, 0), front, end, Asphalt);
+					Surface(b, lot, Town.CarParkAisleU(lot, aisles), half, front, end, Asphalt);
+					for (int k = 0; k < aisles; k++)
+					{
+						double u0 = Town.CarParkAisleU(lot, k);
+						b.SurfaceTurned(lot, u0, u0 + len, front, end, Bays, per, 1.0, 0.0);
+						Surface(b, lot, u0 + len, u0 + len + Town.CarParkAisle, front, end, Asphalt);
+						b.SurfaceTurned(lot, u0 + len + Town.CarParkAisle, u0 + Town.CarParkUnit, front, end, Bays, per, 0.0, 1.0);
 					}
 					b.Apron(lot, Asphalt);
 					b.Kerb(lot);
@@ -1515,6 +1544,32 @@ namespace HalfGripOpenWorld
 			}
 
 			/// <summary>
+			/// A stretch of a lot's surface as <see cref="Surface"/>, its texture turned a quarter: its u (a row of <paramref name="count"/>
+			/// along it) running back with v from v0 to v1, its v across from <paramref name="tv0"/> at u0 to <paramref name="tv1"/> at u1 (a
+			/// column of bays down a car park's aisle).
+			/// </summary>
+			internal void SurfaceTurned(Town.Lot lot, double u0, double u1, double v0, double v1, int material, double count, double tv0, double tv1)
+			{
+				Vector3 a = Point(lot, u0, v0, 0.0), b = Point(lot, u1, v0, 0.0), c = Point(lot, u0, v1, 0.0), d = Point(lot, u1, v1, 0.0);
+				Vector3 facing = (Vector3.up - new Vector3((float)lot.Dx, 0f, (float)lot.Dz) * (float)lot.Grade).normalized;
+				int i = v.Count;
+				v.Add(a);
+				v.Add(b);
+				v.Add(c);
+				v.Add(d);
+				uv.Add(new Vector2(0f, (float)tv0));
+				uv.Add(new Vector2(0f, (float)tv1));
+				uv.Add(new Vector2((float)count, (float)tv0));
+				uv.Add(new Vector2((float)count, (float)tv1));
+				for (int k = 0; k < 4; k++)
+				{
+					n.Add(facing);
+				}
+				Add(material, i, i + 1, i + 2, facing);
+				Add(material, i + 2, i + 1, i + 3, facing);
+			}
+
+			/// <summary>
 			/// A low kerb round a lot's edge: from the surface's edge out and down under the ground, so the surface never shows a gap or a
 			/// lip where it meets the ground or the road's verge. The front runs along the verge's foot.
 			/// </summary>
@@ -1737,7 +1792,7 @@ namespace HalfGripOpenWorld
 		/// The road signs' lettering atlas (<see cref="Signs.Atlas"/>), point-filtered so the letters stay crisp pixels close up, with
 		/// mipmaps so they fade rather than shimmer far off.
 		/// </summary>
-		private static Texture2D SignAtlas()
+		internal static Texture2D SignAtlas()
 		{
 			if (Signs.Atlas == null || Signs.AtlasW == 0)
 			{

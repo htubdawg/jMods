@@ -21,6 +21,11 @@ namespace HalfGripOpenWorld
 		Turning = 6,
 		/// <summary>A town's market place: a paved square opening off the high street near the middle, a market cross and stalls on it, shops facing it from behind.</summary>
 		Market = 7,
+		/// <summary>
+		/// A car park: aisles back from the road with painted bays either side, by a high street, the main town's offices or a village
+		/// church: where the cars that come to them stand (sized to them, see <see cref="Town.CarParks"/>).
+		/// </summary>
+		CarPark = 8,
 	}
 
 	/// <summary>
@@ -53,6 +58,8 @@ namespace HalfGripOpenWorld
 			public double Grade;
 			public ulong Hash;
 			public string Place;
+			/// <summary>A car park's bays kept for the households near it whose cars don't all fit at their door (its share of its place's residents' bays, <see cref="CarParks"/>); the traffic reserves them as it needs (<see cref="Traffic"/>).</summary>
+			public int Residents;
 			/// <summary>
 			/// Where the foot of the road's verge runs in front of the lot, as v (0 at the lot's front, less in front of it), every
 			/// <see cref="FrontStep"/> along from the left edge of its pad: the lot's surface reaches forward to it.
@@ -88,6 +95,8 @@ namespace HalfGripOpenWorld
 				case LotKind.Paddock: w = HillClimb.PaddockW; d = HillClimb.PaddockD; rough = 9.0; return;
 				case LotKind.Turning: w = HillClimb.TurnW; d = HillClimb.TurnD; rough = 9.0; return;
 				case LotKind.Market: w = 150.0; d = 70.0; rough = 5.0; return;
+				// The biggest (each lot's own size is kept on it, Lot.W and Lot.D).
+				case LotKind.CarPark: w = CarParkWidth(CarParkAisles); d = CarParkDepth(CarParkMost); rough = 5.0; return;
 				default: w = 64.0; d = 64.0; rough = 5.0; return;
 			}
 		}
@@ -109,6 +118,8 @@ namespace HalfGripOpenWorld
 				case LotKind.Turning: w = 0.0; v0 = HillClimb.TurnD; d = 0.0; return;
 				// Open to the back, where the shops facing it stand (see Buildings.Market).
 				case LotKind.Market: w = 0.0; v0 = 70.0; d = 0.0; return;
+				// No building: bays to the back.
+				case LotKind.CarPark: w = 0.0; v0 = 1e4; d = 0.0; return;
 				default: w = 26.0; v0 = 44.0; d = 16.0; return;
 			}
 		}
@@ -189,6 +200,7 @@ namespace HalfGripOpenWorld
 				count.TryGetValue(p, out int n);
 				count[p] = n + 1;
 			});
+			CarParks(found);
 			// The rally stage's service area, beside the middle of its straight on the outside of the loop (to the right of the way the
 			// stage runs), its own track leaving from the back.
 			Network.Road stage = Rally.Road;
@@ -235,6 +247,240 @@ namespace HalfGripOpenWorld
 			}
 			Lots.AddRange(found);
 			Index();
+		}
+
+		// ---- car parks ---------------------------------------------------------------------------------------------------------
+
+		/// <summary>
+		/// A car park's layout: aisles running back from the road, open to it at the front, each with a column of bays either side, nose in
+		/// across the aisle; every bay is backed out of into its aisle, turned in it and driven down it to the road, and driven into the
+		/// same way back (the ways a car drives, Manoeuvre, are a few arcs and straights: bays in rows along the road would leave the back
+		/// row's cars a drive round the rows' ends). A bay's width along its column and length across it (as <see cref="Buildings"/> paints
+		/// them), the aisle's width, the strip in front of the first bays (room to turn in off the road), behind the last, and at each side.
+		/// </summary>
+		internal const double CarParkBay = 9.0, CarParkBayLength = 16.0, CarParkAisle = 20.0, CarParkFront = 20.0, CarParkBack = 6.0, CarParkSide = 2.0;
+
+		/// <summary>The most bays in a column, and the fewest (a lot shallower than that isn't worth laying out); the most aisles.</summary>
+		internal const int CarParkMost = 10, CarParkFewest = 4, CarParkAisles = 2;
+
+		/// <summary>The width of one aisle with its two columns of bays.</summary>
+		internal const double CarParkUnit = 2.0 * CarParkBayLength + CarParkAisle;
+
+		/// <summary>A car park's width for <paramref name="aisles"/> aisles.</summary>
+		internal static double CarParkWidth(int aisles)
+		{
+			return aisles * CarParkUnit + 2.0 * CarParkSide;
+		}
+
+		/// <summary>A car park's depth for <paramref name="perColumn"/> bays in each column.</summary>
+		internal static double CarParkDepth(int perColumn)
+		{
+			return CarParkFront + perColumn * CarParkBay + CarParkBack;
+		}
+
+		/// <summary>A car park's aisles (from its width) and bays in each column (from its depth).</summary>
+		internal static void CarParkRows(Lot lot, out int aisles, out int perColumn)
+		{
+			aisles = (int)Math.Floor((lot.W - 2.0 * CarParkSide) / CarParkUnit + 1e-6);
+			perColumn = (int)Math.Floor((lot.D - CarParkFront - CarParkBack) / CarParkBay + 1e-6);
+		}
+
+		/// <summary>Where aisle <paramref name="k"/> of a car park starts along it (its left column's outer edge), in the lot's frame.</summary>
+		internal static double CarParkAisleU(Lot lot, int k)
+		{
+			return -lot.W * 0.5 + CarParkSide + k * CarParkUnit;
+		}
+
+		/// <summary>
+		/// The cars at once a place's high street, offices and church may bring, from what is there (the plots along its roads, as
+		/// <see cref="Plots"/> lays them out): about 1.5 for each office tower, 0.7 for each shop with rooms over it on the high street, 2 for a
+		/// village church; worked out from the traffic's plans over 29 race seeds, weekends among them (the most at once in Kingsbridge 97,
+		/// Westhaven 11, a village 6).
+		/// </summary>
+		private static double CarParkDemand(Places.Place place, int towers, int high)
+		{
+			return 1.5 * towers + 0.7 * high + (place.Kind == PlaceKind.Village ? 2.0 : 0.0);
+		}
+
+		/// <summary>
+		/// The car parks: for every town and village, enough bays for the cars its high street, offices and church bring at once (and half
+		/// as many again, so a car park is all but never full; 12 at least), in one car park or more on its roads nearest its middle, each
+		/// on the first spot along a road (a paved one through the place) where it fits. The biggest first: two aisles, then one, as deep as
+		/// what is left needs. What the traffic parks there is <see cref="Traffic"/>'s (the bays as drawn).
+		/// </summary>
+		private static void CarParks(List<Lot> found)
+		{
+			// The plots along every road, counted by place: towers and high-street shops (whether a house then fits doesn't matter here).
+			Dictionary<Places.Place, (int towers, int high)> counts = new Dictionary<Places.Place, (int, int)>();
+			Dictionary<Places.Place, double> residents = new Dictionary<Places.Place, double>();
+			List<Plots.Plot> plots = new List<Plots.Plot>();
+			for (int r = 0; r < Network.Roads.Count; r++)
+			{
+				Network.Road road = Network.Roads[r];
+				for (int i = 0; i + 1 < road.Count; i++)
+				{
+					plots.Clear();
+					Plots.Along(r, road, i, plots);
+					foreach (Plots.Plot p in plots)
+					{
+						if (p.Towers || p.High)
+						{
+							counts.TryGetValue(p.Place, out (int towers, int high) c);
+							counts[p.Place] = (c.towers + (p.Towers ? 1 : 0), c.high + (p.High ? 1 : 0));
+						}
+						if (p.Terrace && !p.Towers)
+						{
+							residents.TryGetValue(p.Place, out double rn);
+							residents[p.Place] = rn + ResidentsOf(road.Kind);
+						}
+					}
+				}
+			}
+			foreach (Places.Place place in Places.All)
+			{
+				if (place.Kind == PlaceKind.Hamlet)
+				{
+					continue;
+				}
+				counts.TryGetValue(place, out (int towers, int high) c);
+				residents.TryGetValue(place, out double res);
+				int day = Math.Max(12, (int)Math.Ceiling(CarParkDemand(place, c.towers, c.high) * 1.5)), forResidents = (int)Math.Ceiling(res * 1.15);
+				int need = day + forResidents;
+				List<Lot> mine = new List<Lot>();
+				// The spots to try: along the place's paved roads near its middle, a spot every 20, both sides, nearest the middle first.
+				double reach = place.Radius * (place.Kind == PlaceKind.Town ? 0.45 : 0.8);
+				List<(double d, int r, double s, int side)> spots = new List<(double, int, double, int)>();
+				for (int r = 0; r < Network.Roads.Count; r++)
+				{
+					Network.Road road = Network.Roads[r];
+					if (road.Kind == RoadKind.Trunk || road.Kind > RoadKind.Lane || Network.CutWhole(road))
+					{
+						continue;
+					}
+					double length = road.S[road.Count - 1];
+					for (long k = 1; k * 20.0 < length - 20.0; k++)
+					{
+						Network.Locate(road, k * 20.0, out int i, out double t);
+						if (road.Bridge[i] || road.Bridge[i + 1])
+						{
+							continue;
+						}
+						double px = road.X[i] + (road.X[i + 1] - road.X[i]) * t, pz = road.Z[i] + (road.Z[i + 1] - road.Z[i]) * t;
+						double d = Math.Sqrt((px - place.X) * (px - place.X) + (pz - place.Z) * (pz - place.Z));
+						double sx = px - Network.SpawnX, sz = pz - Network.SpawnZ;
+						if (d > reach || sx * sx + sz * sz < 300.0 * 300.0)
+						{
+							continue;
+						}
+						spots.Add((d, r, k * 20.0, -1));
+						spots.Add((d, r, k * 20.0, 1));
+					}
+				}
+				spots.Sort((a, b) => a.d != b.d ? a.d.CompareTo(b.d) : a.r != b.r ? a.r.CompareTo(b.r) : a.s != b.s ? a.s.CompareTo(b.s) : a.side.CompareTo(b.side));
+				int have = 0;
+				for (int n = 0; n < 12 && have < need; n++)
+				{
+					int left = need - have;
+					Lot lot = null;
+					// The size wanted, then smaller ones: two aisles for 24 bays or more, else one, each as deep as what's left needs.
+					List<(int aisles, int per)> sizes = new List<(int, int)>();
+					if (left >= 24)
+					{
+						for (int per = Math.Min(CarParkMost, Math.Max(CarParkFewest, (left + 3) / 4)); per >= CarParkFewest; per--)
+						{
+							sizes.Add((2, per));
+						}
+					}
+					for (int per = Math.Min(CarParkMost, Math.Max(CarParkFewest, (left + 1) / 2)); per >= CarParkFewest; per--)
+					{
+						sizes.Add((1, per));
+					}
+					foreach ((int aisles, int per) in sizes)
+					{
+						double w = CarParkWidth(aisles), dd = CarParkDepth(per);
+						foreach ((double _, int r, double s, int side) in spots)
+						{
+							Network.Road road = Network.Roads[r];
+							Network.Locate(road, s, out int i, out double t);
+							double px = road.X[i] + (road.X[i + 1] - road.X[i]) * t, pz = road.Z[i] + (road.Z[i + 1] - road.Z[i]) * t;
+							double py = road.Y[i] + (road.Y[i + 1] - road.Y[i]) * t;
+							double len = Math.Max(1e-6, road.S[i + 1] - road.S[i]);
+							double dx = (road.X[i + 1] - road.X[i]) / len, dz = (road.Z[i + 1] - road.Z[i]) / len;
+							if (NearJunction(r, road, s, w * 0.5 + CarParkClear))
+							{
+								continue;
+							}
+							lot = Fit(LotKind.CarPark, r, road, s, side, px, pz, py, dx * side, dz * side, Hash(r, (long)(s / 20.0), side), found, -1, w, dd);
+							if (lot != null)
+							{
+								break;
+							}
+						}
+						if (lot != null)
+						{
+							have += 2 * aisles * per;
+							break;
+						}
+					}
+					if (lot == null)
+					{
+						break;
+					}
+					lot.Place = place.Name;
+					found.Add(lot);
+					mine.Add(lot);
+				}
+				// The residents' bays shared out over the place's car parks by their size (no more than leaves the day's need).
+				int residentsHere = Math.Max(0, Math.Min(forResidents, have - day));
+				for (int k = 0; k < mine.Count && have > 0; k++)
+				{
+					CarParkRows(mine[k], out int aisles, out int per);
+					mine[k].Residents = residentsHere * 2 * aisles * per / have;
+				}
+			}
+		}
+
+		/// <summary>
+		/// The cars at home a terrace house on a road of <paramref name="kind"/> may have no room for at its door, worked out from the traffic's
+		/// homes: on a main road all of them (no kerb parking there: 1.9, a household's cars), on a full town street about half, on a back lane
+		/// most (the kerb up on the sidewalk, but narrow), on a secondary road a few; they are the residents a place's car parks keep bays for.
+		/// </summary>
+		private static double ResidentsOf(RoadKind kind)
+		{
+			switch (kind)
+			{
+				case RoadKind.Primary: return 1.9;
+				case RoadKind.Lane: return 0.8;
+				case RoadKind.Street: return 0.6;
+				case RoadKind.Secondary: return 0.5;
+				default: return 0.0;
+			}
+		}
+
+		/// <summary>
+		/// How far along its road a car park keeps from a junction past each of its sides: its cars slow and pull up on the road in front of
+		/// it, and turn in and out across it, clear of the junction's traffic.
+		/// </summary>
+		private const double CarParkClear = 45.0;
+
+		/// <summary>Whether another road's paving (a junction, or the road's end meeting another) is on road <paramref name="r"/>'s line within <paramref name="reach"/> of <paramref name="s"/> along it, or the road ends there.</summary>
+		private static bool NearJunction(int r, Network.Road road, double s, double reach)
+		{
+			double length = road.S[road.Count - 1];
+			if (s - reach < 0.0 || s + reach > length)
+			{
+				return true;
+			}
+			for (double a = s - reach; a <= s + reach; a += 4.0)
+			{
+				Network.Locate(road, a, out int i, out double t);
+				double x = road.X[i] + (road.X[i + 1] - road.X[i]) * t, z = road.Z[i] + (road.Z[i + 1] - road.Z[i]) * t;
+				if (Network.OnOtherPaving(x, z, r))
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 
 		/// <summary>
@@ -298,12 +544,19 @@ namespace HalfGripOpenWorld
 		/// clear of every other road (each road keeps its own side of a block, as with houses), out of the water, on ground near the road's
 		/// height, and clear of the lots already laid out.
 		/// </summary>
-		private static Lot Fit(LotKind kind, int r, Network.Road road, double s, int side, double px, double pz, double py, double ax, double az, ulong h, List<Lot> found, int also = -1)
+		private static Lot Fit(LotKind kind, int r, Network.Road road, double s, int side, double px, double pz, double py, double ax, double az, ulong h, List<Lot> found, int also = -1, double width = 0.0, double depth = 0.0)
 		{
 			Size(kind, out double w, out double d, out double rough);
+			if (width > 0.0)
+			{
+				w = width;
+				d = depth;
+			}
 			// Away from the road (left of the way the lot runs along it).
 			double nx = -az, nz = ax;
-			if (s - w < 0.0 || s + w > road.S[road.Count - 1])
+			// Room along the road for the lot and its pad (a car park), or a lot's width each way (the others, as they always were).
+			double room = kind == LotKind.CarPark ? w * 0.5 + Pad + FrontStep : w;
+			if (s - room < 0.0 || s + room > road.S[road.Count - 1])
 			{
 				return null;
 			}
@@ -344,7 +597,7 @@ namespace HalfGripOpenWorld
 			// straight, so the lot's front is exactly the verge's width from the road's edge, and the test that keeps a lot 4 clear of
 			// every road's edge failed on rounding there.
 			double front = Network.Unpaved(road.Kind) || road.Kind == RoadKind.Climb ? Network.Verge + 0.05 : Network.Verge;
-			double off = most + road.Half + front + d * 0.5;
+			double off = most + Network.Widened(road, s) + front + d * 0.5;
 			double[] foot = new double[count];
 			for (int k = 0; k < count; k++)
 			{
@@ -416,7 +669,8 @@ namespace HalfGripOpenWorld
 						return null;
 					}
 					double g = Network.Ground(x, z, WorldGen.Base(x, z));
-					if (Rivers.Water(x, z, out double level) && g < level + 2.0)
+					// A car park keeps out of the water altogether, as the cars parked on it do (TrafficParking.Clear).
+					if (Rivers.Water(x, z, out double level) && (g < level + 2.0 || kind == LotKind.CarPark))
 					{
 						return null;
 					}
@@ -524,6 +778,28 @@ namespace HalfGripOpenWorld
 			{
 				Local(lot, x, z, out double u, out double v);
 				if (Math.Abs(u) <= lot.W * 0.5 + Pad + margin && v >= Foot(lot, u) - margin && v <= lot.D + Pad + margin)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// Whether (x, z) is in front of a lot, between its front and the far side of its road (<paramref name="reach"/> out from its front),
+		/// within <paramref name="margin"/> of its sides along the road: the way in and out of the lot, where nothing parks at the kerb.
+		/// </summary>
+		internal static bool Fronting(double x, double z, double reach, double margin)
+		{
+			List<Lot> near = Near(x, z);
+			if (near == null)
+			{
+				return false;
+			}
+			foreach (Lot lot in near)
+			{
+				Local(lot, x, z, out double u, out double v);
+				if (Math.Abs(u) <= lot.W * 0.5 + margin && v <= 0.5 && v >= -reach)
 				{
 					return true;
 				}

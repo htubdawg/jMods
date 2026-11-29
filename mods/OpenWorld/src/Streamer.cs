@@ -194,9 +194,15 @@ namespace HalfGripOpenWorld
 
 		private void Update()
 		{
+			// The frame timings' markers in Unity's frame only while the overlay is on.
+			FramePerf.Want(Mod.ShowCoords.Value && player != null);
 			if (player == null)
 			{
 				return;
+			}
+			if (FramePerf.LogDue())
+			{
+				Mod.Log.LogInfo("Frame timings: " + FramePerf.Text()?.Replace("\n", "; ") + "\nFrame timings, every step of Unity's frame: " + FramePerf.AllSteps());
 			}
 			if (Mod.Teleport.Value && Mod.TeleportKey != null && Mod.TeleportKey.Down)
 			{
@@ -503,6 +509,7 @@ namespace HalfGripOpenWorld
 			{
 				return;
 			}
+			long timed = FramePerf.Now;
 			try
 			{
 				WrapRound();
@@ -511,6 +518,8 @@ namespace HalfGripOpenWorld
 			{
 				Mod.Log.LogError("The highway's wrap failed: " + e);
 			}
+			FramePerf.Add(FramePerf.Part.Wrap, timed);
+			timed = FramePerf.Now;
 			try
 			{
 				Origin.Follow(player.transform.position, Mod.ShiftDistance.Value, TileSize);
@@ -519,6 +528,8 @@ namespace HalfGripOpenWorld
 			{
 				Mod.Log.LogError("Origin shift failed: " + e);
 			}
+			FramePerf.Add(FramePerf.Part.Origin, timed);
+			timed = FramePerf.Now;
 			try
 			{
 				Stream();
@@ -527,8 +538,11 @@ namespace HalfGripOpenWorld
 			{
 				Mod.Log.LogError("Tile streaming failed: " + e);
 			}
+			// Streaming's time includes the tiles made in it (shown on their own as well).
+			FramePerf.Add(FramePerf.Part.Stream, timed);
 			if (Far != null)
 			{
+				timed = FramePerf.Now;
 				try
 				{
 					// After the tiles came and went this frame, so the far view's holes follow them with no frame between.
@@ -539,6 +553,7 @@ namespace HalfGripOpenWorld
 				{
 					Mod.Log.LogWarning("Far view failed: " + e);
 				}
+	FramePerf.Add(FramePerf.Part.FarView, timed);
 			}
 		}
 
@@ -940,7 +955,22 @@ namespace HalfGripOpenWorld
 			return true;
 		}
 
+		/// <summary>A tile made from its worked-out heights (timed for the frame timings: its meshes and colliders are made here, on the main thread).</summary>
 		private void Make(Heights data)
+		{
+			long timed = FramePerf.Now;
+			try
+			{
+				MakeTile(data);
+			}
+			finally
+			{
+				FramePerf.Add(FramePerf.Part.Tiles, timed);
+				FramePerf.TileMade();
+			}
+		}
+
+		private void MakeTile(Heights data)
 		{
 			float started = Time.realtimeSinceStartup;
 			int side = Quads + 3;
@@ -997,6 +1027,9 @@ namespace HalfGripOpenWorld
 			go.AddComponent<MeshFilter>().sharedMesh = mesh;
 			MeshRenderer renderer = go.AddComponent<MeshRenderer>();
 			renderer.sharedMaterial = material;
+			// The ground casts shadows (hills on the land behind them at a low sun). 0.32.5 turned them off with the flat surfaces' below;
+			// the owner's frame timings then showed the gain had come from the overlay (laid out on every OnGUI call, inside Unity's
+			// rendering step), not the shadows, so 0.32.6 put them back. Only tiles within the shadow distance are drawn into the map.
 			block.Clear();
 			block.SetTexture("_BaseMap", texture);
 			block.SetTexture("_MainTex", texture);
@@ -1131,7 +1164,15 @@ namespace HalfGripOpenWorld
 			GameObject go = new GameObject(name) { layer = roadLayer };
 			go.transform.SetParent(tile, false);
 			go.AddComponent<MeshFilter>().sharedMesh = mesh;
-			go.AddComponent<MeshRenderer>().sharedMaterials = materials;
+			MeshRenderer partRenderer = go.AddComponent<MeshRenderer>();
+			partRenderer.sharedMaterials = materials;
+			// The verges, sidewalks, tracks, the courses' surfaces and the water lie on the ground and would only shadow themselves, at the
+			// cost of drawing them again into the shadow map for each cascade (0.32.5). The buildings stand up off it, and the roads keep
+			// theirs for their bridges (decks, parapets, the covered bridges' roofs).
+			if (name != "Buildings" && name != "Roads")
+			{
+				partRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+			}
 			if (solid)
 			{
 				go.AddComponent<MeshCollider>().sharedMesh = mesh;
@@ -1310,6 +1351,9 @@ namespace HalfGripOpenWorld
 			Physics.SyncTransforms();
 		}
 
+		private GUIContent overlay;
+		private float overlayAt, overlayWidth, overlayHeight;
+
 		private void OnGUI()
 		{
 			// The place just teleported to, for a few seconds, mid-screen at the top.
@@ -1321,19 +1365,32 @@ namespace HalfGripOpenWorld
 			{
 				return;
 			}
-			Origin.World(player.transform.position, out double x, out double z);
-			string text = "world " + (x / 1000.0).ToString("0.000") + ", " + (z / 1000.0).ToString("0.000") + " thousand units   height " + player.transform.position.y.ToString("0") + " m\n"
-				+ "scene " + player.transform.position.x.ToString("0") + ", " + player.transform.position.z.ToString("0") + "   origin " + Origin.X.ToString("0") + ", " + Origin.Z.ToString("0") + "   shifts " + Origin.Shifts + "\n"
-				+ "tiles " + tiles.Count + " loaded, " + working.Count + " in work"
-				+ (Sky.Status != null ? "\n" + Sky.Status : "")
-				+ (Deer.Status != null ? "\n" + Deer.Status : "")
-				+ (TrafficCars.Status != null ? "\n" + TrafficCars.Status : "")
-				+ (FarView.Showing && FarView.Status != null ? "\n" + FarView.Status : "");
-			GUI.Label(new Rect(12f, 12f, 900f, 130f), text);
+			// The text and its height made four times a second, not on every OnGUI call (several a frame): laying out the long overlay
+			// cost the frame time it was there to measure.
+			float width = Mathf.Min(900f, Screen.width - 24f);
+			if (overlay == null || Time.unscaledTime >= overlayAt || width != overlayWidth)
+			{
+				overlayAt = Time.unscaledTime + 0.25f;
+				overlayWidth = width;
+				Origin.World(player.transform.position, out double x, out double z);
+				string text = "world " + (x / 1000.0).ToString("0.000") + ", " + (z / 1000.0).ToString("0.000") + " thousand units   height " + ((player.transform.position.y - Network.Lift) / 3.3).ToString("0") + " m above the sea\n"
+					+ "scene " + player.transform.position.x.ToString("0") + ", " + player.transform.position.z.ToString("0") + "   origin " + Origin.X.ToString("0") + ", " + Origin.Z.ToString("0") + "   shifts " + Origin.Shifts + "\n"
+					+ "tiles " + tiles.Count + " loaded, " + working.Count + " in work"
+					+ (Sky.Status != null ? "\n" + Sky.Status : "")
+					+ (Deer.Status != null ? "\n" + Deer.Status : "")
+					+ (TrafficCars.Status != null ? "\n" + TrafficCars.Status : "")
+					+ (FarView.Showing && FarView.Status != null ? "\n" + FarView.Status : "")
+					+ (FramePerf.Text() is string frame ? "\n" + frame : "");
+				// As tall as the text is (the deer's and the traffic's lines wrap), so nothing is cut off at the bottom.
+				overlay = new GUIContent(text);
+				overlayHeight = GUI.skin.label.CalcHeight(overlay, width) + 4f;
+			}
+			GUI.Label(new Rect(12f, 12f, width, overlayHeight), overlay);
 		}
 
 		private void OnDestroy()
 		{
+			FramePerf.Remove();
 			if (Instance == this)
 			{
 				Instance = null;
