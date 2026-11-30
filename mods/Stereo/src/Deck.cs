@@ -4,13 +4,16 @@ using System.Collections.Generic;
 using System.IO;
 using UnityEngine;
 using UnityEngine.Networking;
+using UnityEngine.SceneManagement;
 
 namespace HalfGripStereo
 {
 	/// <summary>
 	/// What the stereo plays, and the audio source it plays it on. It lives on the stereo in the cockpit, so it goes with the scene, but
-	/// what it remembers is static, so the stereo carries on from race to race in a session: the disc in it, the track and the place in
-	/// it, pause. The volume is saved in the config.
+	/// what it remembers is static, so the stereo can carry on from race to race in a session: the disc in it, the track and the place in
+	/// it, pause. The volume is saved in the config. Only the player's own disc carries on into the next race (the owner's wish): a
+	/// soundtrack disc, or an empty slot, gives way to the new track's song, as if the stereo had not been touched. A restart (the same
+	/// race scene loaded again with nothing in between) keeps whatever was in.
 	///
 	/// The game starts its race song when the countdown ends (TrackManager.PlayRaceMusic). With the stereo in the car that call is skipped
 	/// (see <see cref="RaceMusicPatch"/>) and the stereo starts instead; until the player picks a disc it plays the disc of the song the
@@ -37,6 +40,9 @@ namespace HalfGripStereo
 		/// <summary>The last song loaded off the disk, kept so the next race does not load it again.</summary>
 		private static AudioClip folderClip;
 		private static string folderPath;
+		/// <summary>The scene of the last race a stereo was in, and whether another scene has loaded since (a results or menu scene).</summary>
+		private static string raceScene;
+		private static bool leftRace = true;
 
 		private AudioSource source;
 		/// <summary>The music has started this race: the countdown ended, or the player touched the stereo.</summary>
@@ -68,6 +74,7 @@ namespace HalfGripStereo
 			source.outputAudioMixerGroup = SoundController.MusicGroup;
 			source.priority = 0;
 			Discs.Find();
+			NewRace();
 			AudioSettings.OnAudioConfigurationChanged += OnAudioChanged;
 			// Put in after the countdown (the cockpit found late), the game's song is already playing: take over from it now, with the
 			// song the game is playing (the map's own is only one of the game's picks: a tutorial's or one of the race songs can be it).
@@ -75,6 +82,34 @@ namespace HalfGripStereo
 			if (tm != null && tm.raceStarted)
 			{
 				Go(GameSong() ?? RunState.ActiveMapMusic);
+			}
+			else if (tm != null && !chosen)
+			{
+				Expect(tm);
+			}
+		}
+
+		/// <summary>
+		/// Before the countdown, the disc of the song the game will pick goes in at once (silent until the countdown ends), so the display
+		/// shows it from the start: a tutorial's fixed song, or the map's (drawn when the race was chosen, Neon 2 included). A race with
+		/// neither gets a random race song only when the countdown ends (TrackManager.PickRaceSong), so its disc waits for <see cref="Go"/>.
+		/// </summary>
+		private void Expect(TrackManager tm)
+		{
+			try
+			{
+				AudioClip clip = !string.IsNullOrEmpty(tm.song) ? Resources.Load<AudioClip>(tm.song) : RunState.ActiveMapMusic;
+				int i = Discs.IndexOf(clip);
+				if (i >= 0 && i != disc)
+				{
+					disc = i;
+					position = 0f;
+				}
+				Mod.Info("Stereo: before the countdown, " + (clip != null ? "the race's song '" + clip.name + "', disc " + (disc + 1) : "no song known yet (a random race song)"));
+			}
+			catch (Exception e)
+			{
+				Mod.Log.LogWarning("Stereo: could not tell the race's song before the countdown: " + e.Message);
 			}
 		}
 
@@ -98,6 +133,41 @@ namespace HalfGripStereo
 			{
 				deviceChanged = true;
 			}
+		}
+
+		/// <summary>Every scene load: one that is not the last race's scene means that race was left (to the results, the menu, ...).</summary>
+		internal static void OnSceneLoaded(Scene scene)
+		{
+			if (scene.name != raceScene)
+			{
+				leftRace = true;
+			}
+		}
+
+		/// <summary>
+		/// A stereo put in a new cockpit: a new race lets go of a soundtrack disc or an empty slot, so the game's pick goes in (unpaused,
+		/// from its start); the player's own disc stays in, playing on. A restart of the same race keeps everything.
+		/// </summary>
+		private void NewRace()
+		{
+			string scene = gameObject.scene.name;
+			bool restart = !leftRace && scene == raceScene;
+			raceScene = scene;
+			leftRace = false;
+			if (restart || !chosen)
+			{
+				Mod.Info("Stereo: " + (restart ? "the race restarted; disc " + (disc + 1) + " stays in" : "a new race"));
+				return;
+			}
+			if (disc >= 0 && disc < Discs.All.Count && Discs.All[disc].Mix)
+			{
+				Mod.Info("Stereo: a new race; the player's own disc stays in");
+				return;
+			}
+			Mod.Info("Stereo: a new race; " + (disc < 0 ? "the slot was empty" : "disc " + (disc + 1) + " goes back") + ", the track's song goes in");
+			chosen = false;
+			paused = false;
+			position = 0f;
 		}
 
 		/// <summary>A disc found late went in before the one in the stereo: the same disc is now one further on.</summary>

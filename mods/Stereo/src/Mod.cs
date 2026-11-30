@@ -124,6 +124,7 @@ namespace HalfGripStereo
 			ctx.PatchAll();
 			ctx.OnSceneLoaded(Discs.OnSceneLoaded);
 			ctx.OnSceneLoaded(Sounds.OnSceneLoaded);
+			ctx.OnSceneLoaded(Deck.OnSceneLoaded);
 			Discs.Find();
 			Sounds.Find();
 			// The player's own folder, made now so it is there to fill before MY is ever played.

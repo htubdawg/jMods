@@ -16,7 +16,6 @@ namespace HalfGripSlapPack
             host = new GameObject("SlapPack.Mirrors");
             Object.DontDestroyOnLoad(host);
             host.AddComponent<MirrorInstaller>().Initialize(ctx);
-            host.AddComponent<WindowDiagnostics>().Initialize(ctx);
             var windows = host.AddComponent<WindowInstaller>();
             windows.Initialize(ctx);
             var windowWeather = host.AddComponent<WindowWeatherInstaller>();
