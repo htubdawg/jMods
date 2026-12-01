@@ -213,8 +213,9 @@ namespace HalfGripOpenWorld
 					boxRenderers.Add(box.GetComponent<MeshRenderer>());
 				}
 				gates = new[] { GateMarker("Event gate (next)"), GateMarker("Event gate (after)") };
-				// The race's start lights: WorldScene hung them over the road at the spawn, as high over it as Tokyo's (the road there is at 0.5).
-				lights = FindFirstObjectByType<RaceStarter>();
+				// The race's start lights: WorldScene hung them over the road at the spawn, as high over it as Tokyo's (the road there is at 0.5),
+				// and put them away; shown over a course's start line while its race needs them.
+				lights = WorldScene.StartLights != null ? WorldScene.StartLights.GetComponent<RaceStarter>() : FindFirstObjectByType<RaceStarter>();
 				lightsHeight = lights != null ? lights.transform.position.y - 0.5f : 0f;
 				gameObject.AddComponent<EventBoard>();
 				List<string> names = new List<string>();
@@ -753,6 +754,10 @@ namespace HalfGripOpenWorld
 		{
 			held = null;
 			Lights(false, false, false);
+			if (lights != null)
+			{
+				lights.gameObject.SetActive(false);
+			}
 			greenUntil = -1.0;
 			if (state == State.Grid || state == State.Running)
 			{
@@ -799,6 +804,7 @@ namespace HalfGripOpenWorld
 			}
 			try
 			{
+				lights.gameObject.SetActive(true);
 				course.At(course.StartS, out double sx, out double sz, out double sy, out double dx, out double dz);
 				Transform t = lights.transform;
 				t.position = Origin.Local(sx, (float)(sy + Network.Lift) + lightsHeight, sz);

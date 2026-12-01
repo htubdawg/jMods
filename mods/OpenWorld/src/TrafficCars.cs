@@ -27,6 +27,10 @@ namespace HalfGripOpenWorld
 		/// <summary>The race's traffic once built (null before, or if it failed): the map overlay and other debug views read it.</summary>
 		internal static TrafficLive Live;
 
+		/// <summary>The traffic drawn now (for the deer: the cars they bolt from and that hit them), and the day second it is drawn at.</summary>
+		internal static TrafficCars Active;
+		private double drawNow = double.NaN;
+
 		/// <summary>How far moving and parked cars are drawn (units: about 450 m and 230 m), and at most how many.</summary>
 		private const float MovingReach = 1500f, ParkedReach = 750f;
 		private const int MostDrawn = 240;
@@ -140,9 +144,11 @@ namespace HalfGripOpenWorld
 		private float chooseMs, drawMs;
 		private int following = -1;
 
-		internal void Setup(TrackManager track)
+		internal void Setup(TrackManager track, Shader lit, WorldAssets assets)
 		{
 			tm = track;
+			truckShader = lit;
+			truckAssets = assets;
 			layer = LayerMask.NameToLayer("Enemy");
 			if (layer < 0)
 			{
@@ -154,6 +160,7 @@ namespace HalfGripOpenWorld
 			raceSeed = Weather.Seed;
 			startSecond = Schedules.StartOf(Sky.StartHourOf(raceSeed));
 			Live = null;
+			Active = this;
 			try
 			{
 				GameObject prefab = tm.enemyCarPrefab;
@@ -856,6 +863,7 @@ namespace HalfGripOpenWorld
 					now -= drawBehind;
 				}
 				bool show = Mod.ShowTraffic.Value && car != null;
+				drawNow = show ? now : double.NaN;
 				// The physics cars' bodies read into their agents first: the step places them where their bodies are.
 				ReadBodies(now);
 				int day = live.DayIndex;
@@ -919,11 +927,29 @@ namespace HalfGripOpenWorld
 			{
 				v.Seen = false;
 			}
-			drawnMoving = drawnParked = lit = 0;
+			drawnMoving = drawnParked = lit = trucksDrawn = 0;
 			float dt = Time.deltaTime;
 			bool lights = Sky.LightsOn;
 			foreach (int c in chosen)
 			{
+				if (live.Truck(c))
+				{
+					// A tractor trailer: its own rig (TrafficTrucks), never the enemy car's copy. A fault there is logged and the trucks
+					// left undrawn, the rest of the traffic going on.
+					if (!trucksFailed)
+					{
+						try
+						{
+							DrawTruck(c, now, cx, cz, lights, ref lit);
+						}
+						catch (Exception e)
+						{
+							trucksFailed = true;
+							Mod.Log.LogWarning("Traffic: the trucks could not be drawn (no trucks this race): " + e);
+						}
+					}
+					continue;
+				}
 				if (!drawn.TryGetValue(c, out View v))
 				{
 					v = Take(c);
@@ -991,12 +1017,13 @@ namespace HalfGripOpenWorld
 				Give(drawn[c]);
 				drawn.Remove(c);
 			}
+			TrucksGone();
 			drawMs = drawMs * 0.95f + 0.05f * (float)((System.Diagnostics.Stopwatch.GetTimestamp() - drew) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
 			if (Mod.ShowCoords.Value)
 			{
 				Schedules p = live.Today;
 				Status = "traffic: " + TrafficLive.Clock(live.M.Now) + " on a " + (p.Weekend ? "weekend day" : "weekday") + (live.DayIndex > 0 ? " (day " + (live.DayIndex + 1) + ")" : "") + ", " + live.DrivingNow + " driving (" + live.MicroNow + " near), "
-					+ live.ParkedNow + " parked; drawn " + drawnMoving + " moving, " + drawnParked + " parked, " + lit + " lit; simulation " + live.StepMs.ToString("0.00")
+					+ live.ParkedNow + " parked; drawn " + drawnMoving + " moving (" + trucksDrawn + " trucks), " + drawnParked + " parked, " + lit + " lit; simulation " + live.StepMs.ToString("0.00")
 					+ " ms a second, choosing " + chooseMs.ToString("0.0") + " ms, drawing " + drawMs.ToString("0.00") + " ms a frame" + PhysicsStatus() + (followText != null ? "\n" + followText : "");
 			}
 			else
@@ -1051,6 +1078,10 @@ namespace HalfGripOpenWorld
 			}
 			double dx = x, dz = z, dhx = hx, dhz = hz;
 			bool moving = kind == TrafficLive.Driving;
+			if (moving)
+			{
+				Dodged(ref dx, ref dz, ref dhx, ref dhz);
+			}
 			double ex = dx - cx, ez = dz - cz;
 			bool shadows = ex * ex + ez * ez < (double)ShadowAt * ShadowAt;
 			Shadows(v, shadows);
@@ -1392,6 +1423,7 @@ namespace HalfGripOpenWorld
 				Give(v);
 			}
 			drawn.Clear();
+			ClearTrucks();
 			chosen.Clear();
 			chosenMoving.Clear();
 		}
@@ -1455,6 +1487,10 @@ namespace HalfGripOpenWorld
 		{
 			Status = null;
 			Live = null;
+			if (Active == this)
+			{
+				Active = null;
+			}
 			room?.Detach();
 			room = null;
 			TrafficRoom.DropAll();
@@ -1462,6 +1498,131 @@ namespace HalfGripOpenWorld
 			{
 				Destroy(map);
 			}
+		}
+
+		/// <summary>
+		/// How far a car swerves round a deer in the road (the owner, 2026-12-01: "can have the traffic swerve too"), and over what: it
+		/// starts easing over <see cref="DodgeFrom"/> short of the deer, is furthest over level with it and back in line
+		/// <see cref="DodgeAfter"/> past it, for a deer within <see cref="DodgeAside"/> of its way (more the nearer it is to the middle).
+		/// </summary>
+		private const double DodgeMost = 3.0, DodgeFrom = 35.0, DodgeAfter = 12.0, DodgeAside = 7.0;
+
+		/// <summary>
+		/// The swerve of a car at (x, z) going along (hx, hz) round the deer on the road drawn here (<see cref="Deer.RoadDeer"/>): sideways
+		/// (<paramref name="ox"/>, <paramref name="oz"/>) behind the deer (to the side it comes from, so the deer goes on out of the way;
+		/// one standing, away from it), and how far the car is turned by it (radians, toward the side it moves over to). Only how a car is
+		/// drawn and where a physics car steers: the simulation's cars stay on their lines, so the traffic stays the same on every machine.
+		/// </summary>
+		internal static void Dodge(double x, double z, double hx, double hz, out double ox, out double oz, out double turn)
+		{
+			ox = oz = turn = 0.0;
+			double best = 0.0;
+			double rx = hz, rz = -hx;
+			foreach ((double deerX, double deerZ, double dhx, double dhz) in Deer.RoadDeer)
+			{
+				double ex = deerX - x, ez = deerZ - z;
+				double along = ex * hx + ez * hz, aside = ex * rx + ez * rz;
+				if (along < -DodgeAfter || along > DodgeFrom || Math.Abs(aside) > DodgeAside)
+				{
+					continue;
+				}
+				double w = along >= 0.0 ? 1.0 - along / DodgeFrom : 1.0 + along / DodgeAfter;
+				double sw = w * w * (3.0 - 2.0 * w);
+				double mag = DodgeMost * sw * (1.0 - 0.5 * Math.Abs(aside) / DodgeAside);
+				if (mag <= best)
+				{
+					continue;
+				}
+				best = mag;
+				double across = dhx * rx + dhz * rz;
+				double side = Math.Abs(across) > 0.2 ? -Math.Sign(across) : (aside >= 0.0 ? -1.0 : 1.0);
+				ox = rx * side * mag;
+				oz = rz * side * mag;
+				// The slope of the swerve along the way: easing over before the deer (the distance ahead shrinking), back after.
+				double dw = along >= 0.0 ? 1.0 / DodgeFrom : -1.0 / DodgeAfter;
+				double slope = DodgeMost * 6.0 * w * (1.0 - w) * dw * (1.0 - 0.5 * Math.Abs(aside) / DodgeAside);
+				turn = side * slope;
+			}
+		}
+
+		/// <summary>A car's pose moved by its swerve (<see cref="Dodge"/>): its middle over, its heading turned toward where it is going.</summary>
+		internal static void Dodged(ref double x, ref double z, ref double hx, ref double hz)
+		{
+			if (Deer.RoadDeer.Count == 0)
+			{
+				return;
+			}
+			Dodge(x, z, hx, hz, out double ox, out double oz, out double turn);
+			if (ox == 0.0 && oz == 0.0)
+			{
+				return;
+			}
+			x += ox;
+			z += oz;
+			// Turned toward its right (hz, -hx) by the turn.
+			double nx = hx + hz * turn, nz = hz - hx * turn, len = Math.Sqrt(nx * nx + nz * nz);
+			hx = nx / len;
+			hz = nz / len;
+		}
+
+		/// <summary>A moving traffic car as the deer see it: its middle (world x, z), the way it faces (unit) and its velocity (units a second).</summary>
+		internal struct Mover
+		{
+			public int Car;
+			public double X, Z, Hx, Hz, Vx, Vz;
+			/// <summary>A physics car's body (driven here), else null.</summary>
+			public Rigidbody Rb;
+			/// <summary>Half its length and width (units); 0: an everyday car's. A tractor trailer is two movers, its tractor and its trailer.</summary>
+			public double HalfLong, HalfWide;
+		}
+
+		/// <summary>
+		/// The moving cars drawn within <paramref name="reach"/> of (x, z), into <paramref name="into"/> (cleared first): a physics car where its
+		/// body is, at its body's speed; a drawn one where it is drawn, its velocity from its pose a quarter second before. None while the
+		/// traffic isn't drawn.
+		/// </summary>
+		internal void MovingNear(double x, double z, double reach, List<Mover> into)
+		{
+			into.Clear();
+			if (live == null || double.IsNaN(drawNow))
+			{
+				return;
+			}
+			foreach (KeyValuePair<int, View> kv in drawn)
+			{
+				int c = kv.Key;
+				Mover m = new Mover { Car = c };
+				if (bodies.TryGetValue(c, out TrafficBody body) && body != null && body.Rb != null)
+				{
+					Origin.World(body.Rb.position, out m.X, out m.Z);
+					Vector3 f = body.Rb.transform.forward, v = body.Rb.linearVelocity;
+					float fl = Mathf.Sqrt(f.x * f.x + f.z * f.z);
+					m.Hx = fl > 1e-4f ? f.x / fl : 0.0;
+					m.Hz = fl > 1e-4f ? f.z / fl : 1.0;
+					m.Vx = v.x;
+					m.Vz = v.z;
+					m.Rb = body.Rb;
+				}
+				else
+				{
+					if (IsPhysical(c) || live.Pose(c, drawNow, out m.X, out m.Z, out m.Hx, out m.Hz, out double _) != TrafficLive.Driving)
+					{
+						continue;
+					}
+					Dodged(ref m.X, ref m.Z, ref m.Hx, ref m.Hz);
+					if (live.Pose(c, drawNow - 0.25, out double bx, out double bz, out double _, out double _, out double _) == TrafficLive.Driving)
+					{
+						m.Vx = (m.X - bx) / 0.25;
+						m.Vz = (m.Z - bz) / 0.25;
+					}
+				}
+				double dx = m.X - x, dz = m.Z - z;
+				if (dx * dx + dz * dz <= reach * reach)
+				{
+					into.Add(m);
+				}
+			}
+			TrucksNear(x, z, reach, into);
 		}
 	}
 }

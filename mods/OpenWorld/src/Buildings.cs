@@ -24,12 +24,13 @@ namespace HalfGripOpenWorld
 		/// signs, a filling station's canopy; the lots' asphalt, parking bays and concrete; the circuit's garage doors and stand seats;
 		/// the rally stage's gravel yard, straw bales and arch banners; the road signs' boards and posts (their lettering atlas); then
 		/// three more walls (yellow stock brick, sage and rose render), two more roofs (brown pantiles, thatch) and the painted trim
-		/// (fascias, barge boards, soffits, copings). The new ones go on the end so the old indices keep their meaning.
+		/// (fascias, barge boards, soffits, copings); then Shoopz's red and its sign. The new ones go on the end so the old indices keep their
+		/// meaning.
 		/// </summary>
 		internal const int Brick = 0, Render = 1, White = 2, Stone = 3, Wood = 4, RedTile = 5, Slate = 6, Metal = 7, Flat = 8;
 		internal const int Glass = 9, Shopfront = 10, Cladding = 11, Sign = 12, Canopy = 13, Asphalt = 14, Bays = 15, Concrete = 16, GarageDoor = 17, Seats = 18;
 		internal const int Gravel = 19, Straw = 20, Banner = 21, Board = 22;
-		internal const int Stock = 23, Sage = 24, Rose = 25, BrownTile = 26, Thatch = 27, Trim = 28, Count = 29;
+		internal const int Stock = 23, Sage = 24, Rose = 25, BrownTile = 26, Thatch = 27, Trim = 28, ShoopzRed = 29, ShoopzSign = 30, Count = 31;
 
 		/// <summary>No roof (a box drawn with walls only).</summary>
 		private const int None = -1;
@@ -949,6 +950,9 @@ namespace HalfGripOpenWorld
 					b.Kerb(lot);
 					return;
 				}
+				case LotKind.Shoopz:
+					Shoopz(b, data, lot);
+					return;
 				case LotKind.Turning:
 					Surface(b, lot, -half, half, 0.0, lot.D, Asphalt);
 					b.Apron(lot, Asphalt);
@@ -1003,6 +1007,78 @@ namespace HalfGripOpenWorld
 			b.Kerb(lot);
 			Town.World(lot, 0.0, bv + bd * 0.5, out double cx, out double cz);
 			data.Footprints.Add((cx, cz, Math.Sqrt(bw * bw + bd * bd) * 0.5));
+		}
+
+		/// <summary>
+		/// Shoopz (<see cref="LotKind.Shoopz"/>), laid out as <see cref="Town"/>'s constants say: tarmac with the canopy's concrete under it, the
+		/// six islands each with a pump either end and the canopy's posts at their ends, the canopy (red all round, SHOOPZ on its front and
+		/// back), the two rows of bays nosed in towards the store, a walk along the store's front, the store (brick, a shopfront along its
+		/// front, a red band round its top with SHOOPZ over the door) and the price pylon by the road at the right-hand corner.
+		/// </summary>
+		private static void Shoopz(Builder b, Data data, Town.Lot lot)
+		{
+			double half = lot.W * 0.5;
+			double c0 = Town.ShoopzCanopyV - Town.ShoopzCanopyD * 0.5, c1 = Town.ShoopzCanopyV + Town.ShoopzCanopyD * 0.5, cw = Town.ShoopzCanopyW * 0.5;
+			double bays = Town.ShoopzPerRow * Town.ShoopzBayWidth * 0.5, len = Town.ShoopzBayLength;
+			double sv0 = Town.ShoopzStoreV, sv1 = Town.ShoopzStoreV + Town.ShoopzStoreD, sw = Town.ShoopzStoreW * 0.5;
+			Surface(b, lot, -half, half, 0.0, c0, Asphalt);
+			Surface(b, lot, -half, -cw, c0, c1, Asphalt);
+			Surface(b, lot, -cw, cw, c0, c1, Concrete);
+			Surface(b, lot, cw, half, c0, c1, Asphalt);
+			Surface(b, lot, -half, half, c1, Town.ShoopzRowA, Asphalt);
+			foreach (double row in new[] { Town.ShoopzRowA, Town.ShoopzRowB })
+			{
+				Surface(b, lot, -half, -bays, row, row + len, Asphalt);
+				BayRow(b, lot, -bays, bays, row, row + len, false);
+				Surface(b, lot, bays, half, row, row + len, Asphalt);
+			}
+			Surface(b, lot, -half, half, Town.ShoopzRowA + len, Town.ShoopzRowB, Asphalt);
+			Surface(b, lot, -half, half, Town.ShoopzRowB + len, sv0, Concrete);
+			Surface(b, lot, -half, -sw, sv0, sv1, Asphalt);
+			Surface(b, lot, sw, half, sv0, sv1, Asphalt);
+			Surface(b, lot, -half, half, sv1, lot.D, Concrete);
+			b.Apron(lot, Asphalt);
+			b.Kerb(lot);
+
+			// The islands, each with its pumps and the canopy's posts at its ends (the posts on the islands, out of the cars' way).
+			double iw = Town.ShoopzIslandW, id = Town.ShoopzIslandD, cv = Town.ShoopzCanopyV;
+			foreach (double u in Town.ShoopzIslands)
+			{
+				Block(b, lot, u, cv, iw, id, 0.6f, Concrete, Flat);
+				Block(b, lot, u, cv - 1.8, 1.6, 1.8, 5.5f, ShoopzRed, Flat);
+				Block(b, lot, u, cv + 1.8, 1.6, 1.8, 5.5f, ShoopzRed, Flat);
+				Block(b, lot, u, cv - id * 0.5 + 0.8, 1.0, 1.0, 13.8f, Metal, Flat);
+				Block(b, lot, u, cv + id * 0.5 - 0.8, 1.0, 1.0, 13.8f, Metal, Flat);
+			}
+			Block(b, lot, 0.0, cv, Town.ShoopzCanopyW, Town.ShoopzCanopyD, 2.5f, ShoopzRed, Flat, -1, 0f, -1, 13.5f);
+			Panel(b, lot, 0.0, c0 - 0.05, 13.75f, 22.0, 2.0f, false);
+			Panel(b, lot, 0.0, c1 + 0.05, 13.75f, 22.0, 2.0f, true);
+
+			// The store, its red band round the top and the sign over the door.
+			Block(b, lot, 0.0, (sv0 + sv1) * 0.5, Town.ShoopzStoreW, Town.ShoopzStoreD, 14f, Brick, Flat, Shopfront, Storey, 0);
+			Block(b, lot, 0.0, (sv0 + sv1) * 0.5, Town.ShoopzStoreW + 1.2, Town.ShoopzStoreD + 1.2, 3f, ShoopzRed, Flat, -1, 0f, -1, 12.2f);
+			Panel(b, lot, 0.0, sv0 - 0.65, 12.4f, 15.0, 2.6f, false);
+
+			// The price pylon by the road, at the right-hand front corner, its sign both ways.
+			double pu = half - 8.0, pv = 6.0;
+			Block(b, lot, pu, pv, 1.2, 1.2, 24f, Metal, Flat);
+			Block(b, lot, pu, pv, 14.0, 1.0, 5f, ShoopzRed, Flat, -1, 0f, -1, 19.5f);
+			Panel(b, lot, pu, pv - 0.55, 20.2f, 12.5, 3.6f, false);
+			Panel(b, lot, pu, pv + 0.55, 20.2f, 12.5, 3.6f, true);
+
+			Town.World(lot, 0.0, (sv0 + sv1) * 0.5, out double cx, out double cz);
+			data.Footprints.Add((cx, cz, Math.Sqrt(Town.ShoopzStoreW * Town.ShoopzStoreW + Town.ShoopzStoreD * Town.ShoopzStoreD) * 0.5));
+		}
+
+		/// <summary>
+		/// A SHOOPZ sign on a lot: <paramref name="w"/> by <paramref name="h"/>, its bottom edge centred u along and v back,
+		/// <paramref name="lift"/> over the surface there, facing the road (or away from it, <paramref name="back"/>), reading left to right.
+		/// </summary>
+		private static void Panel(Builder b, Town.Lot lot, double u, double v, float lift, double w, float h, bool back)
+		{
+			Town.World(lot, u, v, out double x, out double z);
+			float y = (float)(Town.Surface(lot, u) + Network.Lift) + lift;
+			b.Panel(x, z, y, back ? -lot.Dx : lot.Dx, back ? -lot.Dz : lot.Dz, (float)w, h, ShoopzSign);
 		}
 
 		/// <summary>Two rows of bays back to back from <paramref name="v0"/>, each side of a middle island if <paramref name="island"/>.</summary>
@@ -1462,6 +1538,18 @@ namespace HalfGripOpenWorld
 			}
 
 			/// <summary>A small box all of one material, top and sides (a bench's seat, its legs): <paramref name="w"/> along (dx, dz), <paramref name="d"/> across, <paramref name="h"/> high.</summary>
+			/// <summary>
+			/// A flat panel showing its texture once (a sign's face): <paramref name="w"/> along (dx, dz) and <paramref name="h"/> high from
+			/// <paramref name="y"/>, its bottom edge centred on (cx, cz), facing to the right of (dx, dz) turned back, i.e. (dz, -dx), so it
+			/// reads left to right from there.
+			/// </summary>
+			internal void Panel(double cx, double cz, float y, double dx, double dz, float w, float h, int material)
+			{
+				Vector3 c = new Vector3((float)(cx - ox), y, (float)(cz - oz));
+				Vector3 a = new Vector3((float)dx, 0f, (float)dz) * (w * 0.5f), up = Vector3.up * h;
+				Quad(c - a, c + a, c - a + up, c + a + up, new Vector3((float)dz, 0f, (float)-dx), material, 0f, 1f, 0f, 1f);
+			}
+
 			internal void Solid(double cx, double cz, float y, double dx, double dz, float w, float d, float h, int material)
 			{
 				Vector3 c = new Vector3((float)(cx - ox), y, (float)(cz - oz));
@@ -1758,6 +1846,8 @@ namespace HalfGripOpenWorld
 			m[BrownTile] = Make(shader, Pantiles(new Color(0.50f, 0.30f, 0.22f)), "Pantiles");
 			m[Thatch] = Make(shader, ThatchTexture(), "Thatch");
 			m[Trim] = Make(shader, Plain(new Color(0.91f, 0.90f, 0.86f)), "Trim");
+			m[ShoopzRed] = Make(shader, Plain(ShoopzColour), "Shoopz Red");
+			m[ShoopzSign] = Make(shader, ShoopzLettering(), "Shoopz Sign");
 			return m;
 		}
 
@@ -2393,6 +2483,41 @@ namespace HalfGripOpenWorld
 					t.SetPixel(x, y, c);
 				}
 			}
+			t.Apply();
+			return t;
+		}
+
+		/// <summary>Shoopz's red.</summary>
+		private static readonly Color ShoopzColour = new Color(0.80f, 0.07f, 0.09f);
+
+		/// <summary>The SHOOPZ sign's face: white capitals in the pixel font on Shoopz's red, a white line round the edge.</summary>
+		private static Texture2D ShoopzLettering()
+		{
+			const string text = "SHOOPZ";
+			int tw = Lettering.Width(text), w = tw + 12, h = 13;
+			byte[] rgba = new byte[w * h * 4];
+			Color32 red = ShoopzColour;
+			for (int y = 0; y < h; y++)
+			{
+				for (int x = 0; x < w; x++)
+				{
+					bool edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+					int o = (y * w + x) * 4;
+					rgba[o] = edge ? (byte)245 : red.r;
+					rgba[o + 1] = edge ? (byte)245 : red.g;
+					rgba[o + 2] = edge ? (byte)240 : red.b;
+					rgba[o + 3] = 255;
+				}
+			}
+			Lettering.Draw(rgba, w, h, true, (w - tw) / 2, 3, text, 1, 250, 250, 245);
+			Texture2D t = New(w, h);
+			t.wrapMode = TextureWrapMode.Clamp;
+			Color32[] pixels = new Color32[w * h];
+			for (int k = 0; k < pixels.Length; k++)
+			{
+				pixels[k] = new Color32(rgba[k * 4], rgba[k * 4 + 1], rgba[k * 4 + 2], 255);
+			}
+			t.SetPixels32(pixels);
 			t.Apply();
 			return t;
 		}

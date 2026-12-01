@@ -36,6 +36,7 @@ namespace HalfGripOpenWorld
 		internal static ConfigEntry<int> TrafficPhysics;
 		internal static ConfigEntry<int> TrafficLoose;
 		internal static ModKey FollowCarKey;
+		internal static ModKey ShowTruckKey;
 		internal static ConfigEntry<bool> TrafficMap;
 		internal static ConfigEntry<bool> Teleport;
 		internal static ModKey TeleportKey;
@@ -77,7 +78,7 @@ namespace HalfGripOpenWorld
 			TrafficLoose = ctx.Config.Bind("World", "TrafficLoose", 6, new ConfigDescription("With Traffic on, at most how many traffic cars you are about to hit become real cars at that moment when they would otherwise be like walls: parked cars (on their brakes: a nudge barely moves one, a hard hit shoves and spins it), cars pulling out of their space or into it, and moving cars that are not physics cars just then (they brake to a stop). One you leave untouched goes back to how it was once you are 60 units (about 18 m) away. One you knock carries on its day: a moving one drives on at once, a parked one sets off from where it ended up when its trip is due (if you are near; else once you are out of sight of it, from its space); one wrecked or left on its side is gone from its day. Separate from TrafficPhysics, so it takes nothing from the cars driving near you. 0: none, parked cars are walls. Only changes your own game.", new AcceptableValueRange<int>(0, 20)));
 			ShiftDistance = ctx.Config.Bind("World", "ShiftDistance", 1000f, new ConfigDescription("When the car is this many game units (1000 is about 300 m) from the scene's origin, the whole scene is moved back so the car is near 0,0 again. Smaller keeps the physics more precise and shifts more often. Only changes your own game.", new AcceptableValueRange<float>(250f, 4000f)));
 			Teleport = ctx.Config.Bind("Debug", "Teleport", false, "Let the Teleport key (Settings > Controls, F7 unless rebound) jump the car to the next of the world's key places (the spawn, the towns, the retail park, the villages, a filling station, the mountain pass, the circuits), and Shift with it to the one before, to test far parts of the world. Works in a Multiplayer room too, so it is off by default.");
-			ShowCoords = ctx.Config.Bind("Debug", "ShowCoords", false, "Show the car's world position, the origin offset, the tile count, the sky (the time, the rain, cloud and wetness at the car, the grip, the nearest storm) and the traffic (cars driving and parked, what it costs) in the top left corner. With it on, the Follow traffic car key (Settings > Controls, F11 unless rebound) picks the moving car nearest you (again: the next nearest; Shift: none) and shows its day and where it is however far it goes.");
+			ShowCoords = ctx.Config.Bind("Debug", "ShowCoords", false, "Show the car's world position, the origin offset, the tile count, the sky (the time, the rain, cloud and wetness at the car, the grip, the nearest storm) and the traffic (cars driving and parked, what it costs) in the top left corner. With it on, the Follow traffic car key (Settings > Controls, F11 unless rebound) picks the moving car nearest you (again: the next nearest; Shift: none) and shows its day and where it is however far it goes; the Show truck key (Insert unless rebound) parks the tractor trailer broadside ahead of you, to look at.");
 			TrafficMap = ctx.Config.Bind("Debug", "TrafficMap", false, "With ShowCoords on, show every traffic car in the world on a map in the top right corner, as the simulation has it however far off: moving cars green, cars standing in a queue or held at a junction red, those simulated in detail round you white (pink standing), you a yellow cross.");
 			WeatherSkip = ctx.Config.Bind("Debug", "WeatherSkip", false, "Let the Weather skip key (Settings > Controls, F5 unless rebound) move your own sky 5 minutes on (Shift: back), and the Weather fast key (F2 unless rebound) turn on and off a 10x speed for it: the time of day (an hour is 100 seconds) and the storms, to test them; the traffic follows it forward (not back). Only your own view: in a Multiplayer room your sky is then out of step with the others' until the next race.");
 			Verbose = ctx.Config.Bind("Debug", "VerboseLog", false, "Write the detailed log (each origin shift, tile timings) to the BepInEx log. Off, only the world's build, warnings and errors are logged.");
@@ -134,6 +135,11 @@ namespace HalfGripOpenWorld
 			if (FollowCarKey == null)
 			{
 				Log.LogWarning("The Follow traffic car key's default (F11) is taken: rebind it in Settings > Controls");
+			}
+			ShowTruckKey = ctx.Keys.Add(KeyCode.Insert, "Show truck (Open World)", Controls.Section.Race, () => ShowCoords.Value);
+			if (ShowTruckKey == null)
+			{
+				Log.LogWarning("The Show truck key's default (Insert) is taken: rebind it in Settings > Controls");
 			}
 			ctx.OnUnload(MapEntry.Remove);
 			ctx.PatchAll();

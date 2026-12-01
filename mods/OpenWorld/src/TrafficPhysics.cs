@@ -120,6 +120,40 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
+		/// A physics car's way ahead moved by the swerve round any deer in the road (<see cref="Dodge"/>), point by point along its own heading,
+		/// so pure pursuit steers it round the deer and back. The micro reads its middle back onto its line (3 off is well inside astray's 14).
+		/// </summary>
+		private static void DodgeWay(double[] wx, double[] wz, int n)
+		{
+			if (Deer.RoadDeer.Count == 0 || n < 2)
+			{
+				return;
+			}
+			if (dodgeX.Length < n)
+			{
+				dodgeX = new double[n];
+				dodgeZ = new double[n];
+			}
+			// Each point's heading from the way as it was.
+			Array.Copy(wx, dodgeX, n);
+			Array.Copy(wz, dodgeZ, n);
+			for (int k = 0; k < n; k++)
+			{
+				int a = Math.Max(0, k - 1), b = Math.Min(n - 1, k + 1);
+				double hx = dodgeX[b] - dodgeX[a], hz = dodgeZ[b] - dodgeZ[a], len = Math.Sqrt(hx * hx + hz * hz);
+				if (len < 1e-6)
+				{
+					continue;
+				}
+				Dodge(dodgeX[k], dodgeZ[k], hx / len, hz / len, out double ox, out double oz, out double _);
+				wx[k] = dodgeX[k] + ox;
+				wz[k] = dodgeZ[k] + oz;
+			}
+		}
+
+		private static double[] dodgeX = new double[0], dodgeZ = new double[0];
+
+		/// <summary>
 		/// Every physics car's body read into its micro agent, before the simulation steps (the reading stands for the time the other cars are
 		/// drawn at); every loose car near the player given to the micro's drivers as a body in the road, as the player's car is (they queue
 		/// behind a wreck in their lane rather than drive through it).
@@ -158,6 +192,9 @@ namespace HalfGripOpenWorld
 					live.OtherBodies.Add(new Micro.Body { X = r.X, Z = r.Z, Hx = r.Hx, Hz = r.Hz, Vx = r.Vx, Vz = r.Vz, HalfLong = Traffic.CarLength * 0.5, HalfWide = TrafficParking.CarWide * 0.5 });
 				}
 			}
+			// The deer on the roads near this player (and about to step onto them): the drivers stop for them as for a car standing in
+			// the road. Through this machine's inputs, so every machine's micro sees the same (Deer.RoadBodies).
+			Deer.Active?.RoadBodies(live.OtherBodies);
 			foreach (KeyValuePair<int, TrafficBody> kv in bodies)
 			{
 				if (kv.Value != null)
@@ -165,6 +202,7 @@ namespace HalfGripOpenWorld
 					live.Read(kv.Key, kv.Value.Reading(now - Meso.Step));
 				}
 			}
+			ReadTrucks(now);
 		}
 
 		/// <summary>
@@ -241,6 +279,7 @@ namespace HalfGripOpenWorld
 					b.Drive();
 				}
 				int n = live.Mi.WayAhead(c, 4.0, b.WayX, b.WayZ, out bool jump);
+				DodgeWay(b.WayX, b.WayZ, n);
 				bool away = b.Contact ? dx * dx + dz * dz > LooseLeave * LooseLeave || MostLoose == 0 : dx * dx + dz * dz > (double)PhysicsFar * PhysicsFar;
 				if (!show || jump || away)
 				{
@@ -303,6 +342,7 @@ namespace HalfGripOpenWorld
 				nextTake = Time.time + TakeEvery;
 				TakeNearest(now, cx, cz);
 			}
+			TruckBodies(now, cx, cz, show);
 		}
 
 		/// <summary>The nearest drawn micro cars within reach made physics cars, each where and as fast as it is drawn, up to <see cref="MostPhysics"/>.</summary>
@@ -640,6 +680,7 @@ namespace HalfGripOpenWorld
 		/// <summary>Every physics car let go (the traffic switched off, or stopped): its drawn copy takes over, and every loose car goes.</summary>
 		private void ClearPhysics()
 		{
+			ClearTruckPhysics();
 			foreach (KeyValuePair<int, TrafficBody> kv in bodies)
 			{
 				TrafficBody b = kv.Value;
@@ -701,7 +742,7 @@ namespace HalfGripOpenWorld
 				astray += b != null && b.Astray ? 1 : 0;
 			}
 			return "; physics " + PhysicsCount + "/" + MostPhysics + " (made " + madePhysical + ", " + astray + " finding their way back, " + loose.Count + " loose, " + lostToDay + " gone from their day)"
-				+ "; contact " + ContactCount + "/" + MostLoose + " (made " + madeLoose + ", back " + looseBack + ", knocked " + looseKnocked + ")" + RoomStatus();
+				+ "; contact " + ContactCount + "/" + MostLoose + " (made " + madeLoose + ", back " + looseBack + ", knocked " + looseKnocked + ")" + TruckStatus() + RoomStatus();
 		}
 
 		// ---- the contact physics (the old traffic's, on traffic-test-branch) ---------------------------------------------------
@@ -1636,8 +1677,17 @@ namespace HalfGripOpenWorld
 			}
 		}
 
+		/// <summary>Whether its tyres' time flat has been set (the game adds their component as the body first wakes).</summary>
+		private bool tyresSet;
+
 		private void FixedUpdate()
 		{
+			if (!tyresSet && TryGetComponent(out CarTireDamage tyres))
+			{
+				// A shot-out tyre stays flat as long as a truck's (the game's own 6 s came back too soon: the owner).
+				tyres.deadTime = TruckBody.TyreDead;
+				tyresSet = true;
+			}
 			if (Car < 0 && !Loose)
 			{
 				return;
@@ -2238,7 +2288,7 @@ namespace HalfGripOpenWorld
 
 	/// <summary>
 	/// Every hit on an enemy car reaches it through <see cref="EnemyController.TakeDamage(float, bool)"/> (the guns, rockets, rams, spikes,
-	/// blasts, the player's crashes). A traffic car takes it as its own (<see cref="TrafficBody.Damage"/>): it wrecks without counting as a
+	/// blasts, the player's crashes). A traffic car, or a truck's cab (<see cref="TruckDamage"/>), takes it as its own (<see cref="TrafficBody.Damage"/>): it wrecks without counting as a
 	/// kill (no <c>EnemyKilled</c> signal, so no heal, ammo, kill stats or feats; no lifesteal, combo or "WRECKED").
 	/// </summary>
 	[HarmonyPatch(typeof(EnemyController), nameof(EnemyController.TakeDamage), new[] { typeof(float), typeof(bool) })]
@@ -2246,12 +2296,22 @@ namespace HalfGripOpenWorld
 	{
 		private static bool Prefix(EnemyController __instance, float amount)
 		{
-			if (__instance == null || !__instance.TryGetComponent(out TrafficBody body))
+			if (__instance == null)
 			{
 				return true;
 			}
-			body.Damage(amount);
-			return false;
+			if (__instance.TryGetComponent(out TrafficBody body))
+			{
+				body.Damage(amount);
+				return false;
+			}
+			if (__instance.TryGetComponent(out TruckPart part))
+			{
+				// A truck's cab (TruckDamage: the component is there so the weapons find it).
+				part.Truck?.Damage(amount);
+				return false;
+			}
+			return true;
 		}
 	}
 }

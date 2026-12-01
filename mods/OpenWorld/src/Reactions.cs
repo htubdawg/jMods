@@ -376,7 +376,7 @@ namespace HalfGripOpenWorld
 				{
 					break;
 				}
-				if (far[i] < (SpotRadius + 1.0) * (SpotRadius + 1.0) || crossing || Walkable(px, pz, g.Spots[i].X, g.Spots[i].Z, 1.0))
+				if (far[i] < (SpotRadius + 1.0) * (SpotRadius + 1.0) || crossing || Walkable(px, pz, g.Spots[i].X, g.Spots[i].Z, 1.0, g))
 				{
 					from = i;
 					break;

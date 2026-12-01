@@ -31,7 +31,7 @@ namespace HalfGripOpenWorld
 		internal const byte Tag = 0x7B;
 
 		/// <summary>The messages' layout. Raise it with any change to what they carry.</summary>
-		internal const byte Version = 3;
+		internal const byte Version = 4;
 
 		/// <summary>The most bytes in one reliable message (HalfGripTools' limit, as the old room's) and one unreliable (its <c>Net.MaxUnreliable</c> is 1100).</summary>
 		internal const int MostReliable = 3800, MostUnreliable = 1100;
@@ -73,6 +73,8 @@ namespace HalfGripOpenWorld
 			States = 6,
 			/// <summary>A hit on a stand-in, to the machine with the car's body.</summary>
 			Damage = 7,
+			/// <summary>A truck's tyre shot out, to everybody (each bursts it on its body or stand-in; the one with the bodies feels it).</summary>
+			Tyre = 8,
 		}
 
 		/// <summary>How the room's messages go (the game's network, or a pretend one).</summary>
@@ -130,6 +132,9 @@ namespace HalfGripOpenWorld
 
 		/// <summary>A hit on a car whose body this machine has, from a stand-in on another (car, amount).</summary>
 		internal Action<int, float> Damaged;
+
+		/// <summary>A truck's tyre shot out on another machine: the car and the wheel (<see cref="TruckBody.Burst"/>'s numbering).</summary>
+		internal Action<int, int> TyreCame;
 
 		/// <summary>For the log and trafficsim: bundles closed (host) or run, states sent, times found out of step, pieces sent; bodies' states in and hits sent.</summary>
 		internal int Bundles, StatesSent, OutOfStep, PiecesSent, BundlesResent, BodiesIn, HitsSent;
@@ -463,6 +468,16 @@ namespace HalfGripOpenWorld
 							if (car >= 0 && amount > 0f && amount < 1e6f)
 							{
 								Damaged?.Invoke(car, amount);
+							}
+							return;
+						}
+						case Msg.Tyre:
+						{
+							int car = r.ReadInt32();
+							int wheel = r.ReadInt32();
+							if (car >= 0 && wheel >= 0 && wheel < 1000)
+							{
+								TyreCame?.Invoke(car, wheel);
 							}
 							return;
 						}
@@ -923,9 +938,11 @@ namespace HalfGripOpenWorld
 			internal bool Loose => (Flags & FlagLoose) != 0;
 			/// <summary>Its lamps dark (a parked car).</summary>
 			internal bool Dark => (Flags & FlagDark) != 0;
+			/// <summary>A tractor trailer's trailer (its tractor's state is the car's without this flag; <see cref="TruckBody"/>).</summary>
+			internal bool Trailer => (Flags & FlagTrailer) != 0;
 		}
 
-		internal const byte FlagAlive = 1, FlagHurt = 2, FlagLoose = 4, FlagDark = 8;
+		internal const byte FlagAlive = 1, FlagHurt = 2, FlagLoose = 4, FlagDark = 8, FlagTrailer = 16;
 
 		/// <summary>Bytes in one car's state, and in a states message's head.</summary>
 		private const int StateBytes = 4 + 4 * 3 + 2 * 4 + 4 * 3 + 1 + 1;
@@ -1004,6 +1021,24 @@ namespace HalfGripOpenWorld
 				link.ToOne(to, m.ToArray());
 			}
 			HitsSent++;
+		}
+
+		/// <summary>A truck's tyre shot out here, sent to everybody (reliably: a burst tyre must not be missed).</summary>
+		internal void Tyre(int car, int wheel)
+		{
+			if (car < 0 || wheel < 0)
+			{
+				return;
+			}
+			using (MemoryStream m = new MemoryStream(16))
+			using (BinaryWriter w = new BinaryWriter(m))
+			{
+				Head(w, Msg.Tyre);
+				w.Write(car);
+				w.Write(wheel);
+				w.Flush();
+				link.ToAll(m.ToArray());
+			}
 		}
 
 		private void ReadStates(ulong from, BinaryReader r)

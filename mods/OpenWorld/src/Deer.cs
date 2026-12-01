@@ -621,7 +621,7 @@ namespace HalfGripOpenWorld
 					double sx, sz;
 					if (kills.Dead.TryGetValue(DeerKills.Key(g, m), out DeerKills.Body body))
 					{
-						DeerKills.Pose bp = body.At(t, Herds.Ground, Gravity);
+						DeerKills.Pose bp = body.At(t, Herds.Ground, Gravity, DeerHops.Nearest);
 						sx = bp.X;
 						sz = bp.Z;
 					}
@@ -646,6 +646,7 @@ namespace HalfGripOpenWorld
 			}
 			int drawn = 0;
 			float dt = Time.deltaTime;
+			RoadDeer.Clear();
 			for (int k = 0; k < near.Count && drawn < MostDrawn; k++, drawn++)
 			{
 				int g = near[k].g, m = near[k].m;
@@ -661,7 +662,7 @@ namespace HalfGripOpenWorld
 				Herds.Group group = herds.Groups[g];
 				if (kills.Dead.TryGetValue(key, out DeerKills.Body body))
 				{
-					DrawBody(v, group.Members[m], body.At(t, Herds.Ground, Gravity), dt);
+					DrawBody(v, group.Members[m], body.At(t, Herds.Ground, Gravity, DeerHops.Nearest), dt);
 				}
 				else
 				{
@@ -670,11 +671,25 @@ namespace HalfGripOpenWorld
 					v.WorldX = s.X;
 					v.WorldZ = s.Z;
 					v.StateYaw = s.Yaw;
+					if (AtCrossing(group, s.X, s.Z))
+					{
+						RoadDeer.Add((s.X, s.Z, Math.Cos(s.Yaw), Math.Sin(s.Yaw)));
+					}
 					Draw(v, group.Members[m], s, dt);
 				}
 			}
 			CarHits(car, t);
 			React(car, t, cx, cz);
+			if (TrafficCars.Active != null)
+			{
+				TrafficCars.Active.MovingNear(cx, cz, TrafficReach, movers);
+				TrafficHits(t);
+				TrafficReact(t, cx, cz);
+			}
+			else
+			{
+				movers.Clear();
+			}
 			gone.Clear();
 			foreach (KeyValuePair<int, View> kv in live)
 			{
@@ -705,7 +720,7 @@ namespace HalfGripOpenWorld
 				float nearest = near.Count > 0 ? near[0].d : -1f;
 				Status = "deer: " + drawn + " drawn" + (nearest >= 0f ? ", nearest " + (nearest / 3.3f).ToString("0") + " m" : "") + "; the nearest group's crossing "
 					+ (Math.Sqrt(best) / 3.3).ToString("0") + " m " + Sky.Compass(bx, bz) + " (" + herds.Groups.Length + " groups, " + herds.DeerCount + " deer this race; out feeding: "
-					+ (Herds.Activity(herds.Hour(t)) * 100.0).ToString("0") + "%; killed: " + kills.Count + ", " + hitCount + " by this car, " + shotCount + " shot here; reacting: " + reacting + ")";
+					+ (Herds.Activity(herds.Hour(t)) * 100.0).ToString("0") + "%; killed: " + kills.Count + ", " + hitCount + " by this car, " + trafficKills + " by the traffic here, " + shotCount + " shot here; reacting: " + reacting + ")";
 			}
 		}
 
@@ -775,6 +790,18 @@ namespace HalfGripOpenWorld
 						break;
 					}
 			}
+			// Over a rail on the highway (DeerHops): in the air, stretched out, more the higher it is.
+			float lift = (float)DeerHops.Lift(s.X, s.Z);
+			if (lift > 0f)
+			{
+				float k = Mathf.Clamp01(lift / (float)DeerHops.Height * 1.6f);
+				Quaternion[] stretched = DeerMesh.Poses[extend];
+				for (int i = 0; i < bones; i++)
+				{
+					target[i] = Quaternion.Slerp(target[i], stretched[i], k);
+				}
+				bob = 0f;
+			}
 			if (s.Flag)
 			{
 				// Alarmed: the tail up, a white flag.
@@ -808,7 +835,7 @@ namespace HalfGripOpenWorld
 			}
 			v.Bones[0].localPosition = DeerMesh.Offsets[0] + new Vector3(0f, bob, 0f);
 
-			Vector3 at = Origin.ToLocal(new Vector3((float)s.X, v.Y, (float)s.Z));
+			Vector3 at = Origin.ToLocal(new Vector3((float)s.X, v.Y + lift, (float)s.Z));
 			v.Root.SetPositionAndRotation(at, Quaternion.Euler(v.Pitch, v.Yaw, 0f));
 			float size = (float)member.Scale;
 			v.Root.localScale = new Vector3(size, size, size);
@@ -984,6 +1011,228 @@ namespace HalfGripOpenWorld
 				}
 			}
 		}
+
+		// ---- the traffic (the owner, 2026-12-01: "the traffic has to interact with deer when players are nearby") ---------------
+
+		/// <summary>The live deer drawn on their road at their crossing this frame (world x, z, the way each faces): the traffic swerves round them (<see cref="TrafficCars.Dodge"/>).</summary>
+		internal static readonly List<(double x, double z, double hx, double hz)> RoadDeer = new List<(double, double, double, double)>();
+
+		/// <summary>The traffic's moving cars near this machine's car, this frame.</summary>
+		private readonly List<TrafficCars.Mover> movers = new List<TrafficCars.Mover>();
+
+		/// <summary>How far from this machine's car traffic cars are looked at for the deer (the deer are drawn within <see cref="Reach"/>).</summary>
+		private const double TrafficReach = 600.0;
+
+		/// <summary>
+		/// How far from this machine's car the deer on the roads are given to the traffic's drivers (<see cref="RoadBodies"/>): the micro's
+		/// cars round a player out to 1,900, but a deer matters to the cars coming up to it, and a far player's machine gives its own.
+		/// </summary>
+		private const double BodyReach = 1100.0;
+
+		/// <summary>Whether a point is on group g's road at its crossing (the paving and a little: where a deer is in a car's way).</summary>
+		private static bool AtCrossing(Herds.Group g, double x, double z)
+		{
+			double cx = x - g.Site.X, cz = z - g.Site.Z;
+			return Herds.OnRoad(g, x, z) && cx * cx + cz * cz < (g.Site.Half + 12.0) * (g.Site.Half + 12.0);
+		}
+
+		/// <summary>
+		/// The live deer near this machine's car that are on their road at their crossing, now or in the next couple of seconds, as bodies the
+		/// traffic's drivers see (into <paramref name="into"/>, the physics cars' list, <see cref="TrafficLive.OtherBodies"/>): the cars slow
+		/// and stop for them and queue behind them as for a car standing in the road. They go to the host in this machine's inputs, so every
+		/// machine's traffic sees the same deer whatever reactions it has heard of yet. Called by the traffic once a frame.
+		/// </summary>
+		internal void RoadBodies(List<Micro.Body> into)
+		{
+			if (herds == null || failed || !Mod.ShowDeer.Value || tm == null || tm.playerCarController == null)
+			{
+				return;
+			}
+			double t = tm.TimeSinceRaceStart;
+			Origin.World(tm.playerCarController.transform.position, out double cx, out double cz);
+			for (int g = 0; g < herds.Groups.Length; g++)
+			{
+				Herds.Group group = herds.Groups[g];
+				double dx = group.Site.X - cx, dz = group.Site.Z - cz;
+				if (dx * dx + dz * dz > BodyReach * BodyReach)
+				{
+					continue;
+				}
+				for (int m = 0; m < group.Members.Length; m++)
+				{
+					if (room.IsDead(g, m))
+					{
+						continue;
+					}
+					foreach (double ahead in Micro.DeerAhead)
+					{
+						herds.Live(group, m, t + ahead, ref move, ref scratch, out DeerState s);
+						if (AtCrossing(group, s.X, s.Z))
+						{
+							into.Add(Micro.DeerBody(s.X, s.Z, s.Yaw, s.Speed, ahead == 0.0));
+						}
+					}
+				}
+			}
+		}
+
+		/// <summary>
+		/// A traffic car bearing down on a deer in its road sends its group off: within about 2 s of it at its speed toward it, coming at it
+		/// (the deer within a few units of the car's way), or very near. As this machine's car does, claimed of the host; which way by chance
+		/// (over the road or back, or frozen in the lights at night: the cars stop for it). Deer off the road let the traffic pass.
+		/// </summary>
+		private void TrafficReact(double t, double cx, double cz)
+		{
+			if (movers.Count == 0)
+			{
+				return;
+			}
+			for (int g = 0; g < herds.Groups.Length; g++)
+			{
+				Herds.Group group = herds.Groups[g];
+				double sx = group.Site.X - cx, sz = group.Site.Z - cz;
+				if (sx * sx + sz * sz > 450.0 * 450.0 || room.Waiting(g) || Herds.Running(group, t))
+				{
+					continue;
+				}
+				for (int m = 0; m < group.Members.Length; m++)
+				{
+					if (room.IsDead(g, m))
+					{
+						continue;
+					}
+					herds.Live(group, m, t, ref move, ref scratch, out DeerState s);
+					if (!AtCrossing(group, s.X, s.Z))
+					{
+						continue;
+					}
+					foreach (TrafficCars.Mover c in movers)
+					{
+						double ex = s.X - c.X, ez = s.Z - c.Z;
+						double dist = Math.Sqrt(ex * ex + ez * ez);
+						if (dist > 250.0)
+						{
+							continue;
+						}
+						double speed = Math.Sqrt(c.Vx * c.Vx + c.Vz * c.Vz);
+						double closing = dist > 0.01 ? (c.Vx * ex + c.Vz * ez) / dist : 0.0;
+						// How far off the car's way the deer is (across its heading).
+						double aside = Math.Abs(ex * c.Hz - ez * c.Hx);
+						bool coming = closing > 2.0 && aside < 9.0 && dist / Math.Max(closing, 1e-3) < 2.2;
+						if (!coming && !(dist < 18.0 && speed > 2.0))
+						{
+							continue;
+						}
+						FleeWay way = Herds.ChooseWay(group, room.Count(g), true, herds.Hour(t), false);
+						if (room.Claim(new Reaction { Group = g, Kind = ReactKind.Flee, Way = way, T0 = t, FromX = c.X, FromZ = c.Z }))
+						{
+							noticed.Remove(g);
+							crossAfter.Remove(g);
+							Mod.Info("Deer: group " + g + " flees " + way + " from a traffic car " + (dist / 3.3).ToString("0") + " m off at " + (speed * SpeedDashboard.SpeedToDisplay).ToString("0") + " on the speedometer");
+						}
+						break;
+					}
+					if (room.Waiting(g))
+					{
+						break;
+					}
+				}
+			}
+		}
+
+		/// <summary>
+		/// The traffic's moving cars against the live deer drawn near them, as this machine's car is tested (<see cref="CarHits"/>): an
+		/// everyday car's box at its pose now and a frame back along its way. A deer touched by a car going faster than
+		/// <see cref="HitSlowest"/> is killed and thrown (claimed of the host, as a hit by this machine's car is); a physics car driven here
+		/// loses some of its way to it. The cars' drivers brake for deer in the road (<see cref="RoadBodies"/>), so this is the one that
+		/// darted out too close.
+		/// </summary>
+		private void TrafficHits(double t)
+		{
+			float dt = Mathf.Max(Time.deltaTime, 1e-3f);
+			foreach (TrafficCars.Mover c in movers)
+			{
+				double speed = Math.Sqrt(c.Vx * c.Vx + c.Vz * c.Vz);
+				if (speed < HitSlowest)
+				{
+					continue;
+				}
+				float y = (float)Herds.Ground(c.X, c.Z);
+				Vector3 nowPos = Origin.ToLocal(new Vector3((float)c.X, y, (float)c.Z));
+				Vector3 vel = new Vector3((float)c.Vx, 0f, (float)c.Vz);
+				Vector3 prevPos = nowPos - vel * dt;
+				Quaternion rot = Quaternion.LookRotation(new Vector3((float)c.Hx, 0f, (float)c.Hz), Vector3.up);
+				int steps = Mathf.Clamp(Mathf.CeilToInt(vel.magnitude * dt / 1.5f), 0, 8);
+				// An everyday car's box, or a tractor trailer's tractor or trailer (taller, as long as it is).
+				Vector3 boxMin = TrafficBoxMin, boxMax = TrafficBoxMax;
+				if (c.HalfLong > 0.0)
+				{
+					boxMin = new Vector3(-(float)c.HalfWide, 0f, -(float)c.HalfLong);
+					boxMax = new Vector3((float)c.HalfWide, 13.5f, (float)c.HalfLong);
+				}
+				float near = 25f + (float)c.HalfLong;
+				foreach (View v in live.Values)
+				{
+					if (v.Dead || !v.Seen || v.Fresh)
+					{
+						continue;
+					}
+					Vector3 at = v.Root.position;
+					if ((at.x - nowPos.x) * (at.x - nowPos.x) + (at.z - nowPos.z) * (at.z - nowPos.z) > near * near)
+					{
+						continue;
+					}
+					Shapes(v);
+					if (!Touches(prevPos, rot, nowPos, rot, steps, boxMin, boxMax, out Vector3 contact))
+					{
+						continue;
+					}
+					TrafficHit(c, v, contact, vel, t);
+				}
+			}
+		}
+
+		/// <summary>A traffic car's box in its own frame (an everyday car: 6.4 wide, 14 long, 4.5 high from the ground).</summary>
+		private static readonly Vector3 TrafficBoxMin = new Vector3(-3.2f, 0f, -7f), TrafficBoxMax = new Vector3(3.2f, 4.5f, 7f);
+
+		/// <summary>A traffic car's hit on a deer: the deer killed and thrown along the car's way (as by this machine's car), the car slowed if it is a physics car driven here.</summary>
+		private void TrafficHit(TrafficCars.Mover c, View v, Vector3 contact, Vector3 vel, double t)
+		{
+			Herds.Member member = herds.Groups[v.G].Members[v.M];
+			float size = (float)member.Scale;
+			float weight = size * size * size;
+			float speed = vel.magnitude;
+			Vector3 dir = vel / speed;
+			Vector3 mid = Origin.ToLocal(new Vector3((float)c.X, contact.y, (float)c.Z));
+			Vector3 toDeer = contact - mid;
+			toDeer.y = 0f;
+			toDeer = toDeer.sqrMagnitude > 0.01f ? toDeer.normalized : dir;
+			float along = Mathf.Clamp(0.45f + 0.55f * Vector3.Dot(dir, toDeer), 0.2f, 1f);
+			float impact = speed * along;
+			if (c.Rb != null)
+			{
+				c.Rb.AddForceAtPosition(-vel * (HitSlowing * weight * along * c.Rb.mass), contact, ForceMode.Impulse);
+			}
+			Vector3 side = toDeer - dir * Vector3.Dot(toDeer, dir);
+			Vector3 thrown = vel * (1.0f + 0.1f * along) + side * (0.15f * speed) + Vector3.up * Mathf.Min((float)DeerKills.MostLaunch, 1.5f + 0.09f * impact);
+			double yaw = v.StateYaw;
+			double rightX = Math.Sin(yaw), rightZ = -Math.Cos(yaw);
+			double push = thrown.x * rightX + thrown.z * rightZ;
+			double u = Herds.Unit((ulong)(uint)kills.Seed, (ulong)v.G, (ulong)v.M, 0xD1E), u2 = Herds.Unit((ulong)(uint)kills.Seed, (ulong)v.G, (ulong)v.M, 0xD1F);
+			Kill(new DeerKills.Kill
+			{
+				Seed = kills.Seed, Group = v.G, Member = v.M, How = DeerKills.How.Car,
+				X = v.WorldX, Z = v.WorldZ, Y = Herds.Ground(v.WorldX, v.WorldZ) + DeerKills.CentreHeight * size,
+				Vx = thrown.x, Vy = thrown.y, Vz = thrown.z, Yaw = yaw, Scale = size,
+				Spin = (push >= 0.0 ? 1.0 : -1.0) * (2.5 + 4.0 * u) * Math.Min(1.0, impact / 20.0 + 0.3), Turn = (u2 - 0.5) * 3.0,
+				Side = push >= 0.0 ? 1 : -1,
+			}, t);
+			v.Dead = true;
+			trafficKills++;
+			Mod.Info("Deer: hit by a traffic car at " + (impact * SpeedDashboard.SpeedToDisplay).ToString("0") + " on the speedometer");
+		}
+
+		private int trafficKills;
 
 		/// <summary>Group g flees from a point (a kill, a shot), unless it is already galloping off or a claim of this machine's waits.</summary>
 		private void Flee(int g, double x, double z, double t, bool shot)
@@ -1222,8 +1471,14 @@ namespace HalfGripOpenWorld
 			prevRot = rot;
 		}
 
-		/// <summary>Whether any of <see cref="shapes"/> is in the car's box at any of the poses tested; where, if so.</summary>
+		/// <summary>Whether any of <see cref="shapes"/> is in this machine's car's box at any of the poses tested; where, if so.</summary>
 		private bool Touches(Vector3 prevPos, Quaternion prevRot, Vector3 nowPos, Quaternion nowRot, int steps, out Vector3 contact)
+		{
+			return Touches(prevPos, prevRot, nowPos, nowRot, steps, boxMin, boxMax, out contact);
+		}
+
+		/// <summary>Whether any of <see cref="shapes"/> is in a box (<paramref name="boxMin"/> to <paramref name="boxMax"/> in the car's frame) at any of the poses tested.</summary>
+		private bool Touches(Vector3 prevPos, Quaternion prevRot, Vector3 nowPos, Quaternion nowRot, int steps, Vector3 boxMin, Vector3 boxMax, out Vector3 contact)
 		{
 			for (int k = steps; k >= 0; k--)
 			{
@@ -1464,6 +1719,7 @@ namespace HalfGripOpenWorld
 		private void OnDestroy()
 		{
 			Status = null;
+			RoadDeer.Clear();
 			if (Active == this)
 			{
 				Active = null;

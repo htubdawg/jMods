@@ -60,6 +60,12 @@ namespace HalfGripOpenWorld
 		/// most of the time (the owner, 2026-11-24, found 10 too thin); about 18,000 a day on the trunk's count.
 		/// </summary>
 		internal const int Circling = 100;
+		/// <summary>
+		/// The share of the through traffic that is tractor trailers (the owner, 2026-12-01: "tractor trailers on the highway"): about a
+		/// quarter, as on a rural interstate (FHWA's vehicle class counts put combination trucks at 20 to 30% of rural interstate traffic).
+		/// Which through cars they are is drawn from the race's seed.
+		/// </summary>
+		internal const double TruckShare = 0.25;
 
 		/// <summary>
 		/// Tours a household makes in a day, by purpose (work per worker, the rest per household): weekday, weekend. A weekday's mix is the
@@ -149,6 +155,8 @@ namespace HalfGripOpenWorld
 			public Leg[] Legs;
 			/// <summary>A through car: circling the trunk all day from <see cref="Start"/> the way <see cref="Way"/> along its edge (+1 from A to B).</summary>
 			public bool Through;
+			/// <summary>A tractor trailer (a through car only): <see cref="Traffic.TruckLength"/> long, its trailer drawn and driven behind it.</summary>
+			public bool Truck;
 			public Traffic.Anchor Start;
 			public int Way;
 		}
@@ -209,7 +217,12 @@ namespace HalfGripOpenWorld
 
 		internal string Report()
 		{
-			return Cars.Count + " cars (" + Circling + " through), a " + (Weekend ? "weekend" : "weekday") + "; " + Kept + " tours of " + Candidates
+			int trucks = 0;
+			foreach (Car c in Cars)
+			{
+				trucks += c.Truck ? 1 : 0;
+			}
+			return Cars.Count + " cars (" + Circling + " through, " + trucks + " of them tractor trailers), a " + (Weekend ? "weekend" : "weekday") + "; " + Kept + " tours of " + Candidates
 				+ " (work " + TourCount[0] + ", shop " + TourCount[1] + ", errand " + TourCount[2] + ", social " + TourCount[3] + ", " + Chained
 				+ " commutes with a stop); " + (PlannedSeconds / Math.Max(1.0, TargetSeconds) * 100.0).ToString("0") + "% of the survey's driving; "
 				+ BuildMs.ToString("0") + " ms";
@@ -728,11 +741,13 @@ namespace HalfGripOpenWorld
 				}
 				Traffic.Edge e = Traffic.Edges[trunk[ti]];
 				double u = Math.Max(0.0, Math.Min(1.0, (want - before) / Math.Max(1.0, e.Length)));
-				// Clear of the junctions at its ends by a car's length or two.
-				double s = Math.Max(e.Sa + 30.0, Math.Min(e.Sb - 30.0, e.Sa + (e.Sb - e.Sa) * u));
+				bool truck = Plots.Unit(Noise.Mix(salt ^ 0x7A0C_0000UL ^ (ulong)i), 0) < TruckShare;
+				// Clear of the junctions at its ends by a car's length or two (a tractor trailer's tail too, whichever way it goes).
+				double clear = 30.0 + (truck ? Traffic.TruckLength : 0.0);
+				double s = Math.Max(e.Sa + clear, Math.Min(e.Sb - clear, e.Sa + (e.Sb - e.Sa) * u));
 				Traffic.At(Network.Roads[e.Road], s, out double x, out double z, out double _);
 				Traffic.Anchor start = new Traffic.Anchor { Edge = trunk[ti], S = s, Side = 1, X = x, Z = z };
-				Cars.Add(new Car { Through = true, Start = start, Way = i % 2 == 0 ? 1 : -1, Stops = new Stop[0], Legs = new Leg[0] });
+				Cars.Add(new Car { Through = true, Truck = truck, Start = start, Way = i % 2 == 0 ? 1 : -1, Stops = new Stop[0], Legs = new Leg[0] });
 			}
 		}
 
@@ -775,7 +790,7 @@ namespace HalfGripOpenWorld
 					stops[i].WantLeave += offset;
 				}
 			}
-			return new Car { Household = c.Household, Index = c.Index, Stops = stops, Legs = c.Legs, Through = c.Through, Start = c.Start, Way = c.Way };
+			return new Car { Household = c.Household, Index = c.Index, Stops = stops, Legs = c.Legs, Through = c.Through, Truck = c.Truck, Start = c.Start, Way = c.Way };
 		}
 
 		internal enum State

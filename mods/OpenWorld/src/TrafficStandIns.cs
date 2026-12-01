@@ -19,6 +19,7 @@ namespace HalfGripOpenWorld
 	///   (too many stand-ins, or they stopped coming) the car is drawn from the simulation as any car, on its line.</para>
 	/// <para>- A hit on a stand-in goes to the machine with the body (<see cref="TrafficRoom.Damage"/>), whose smoke or wreck comes back in its
 	///   states.</para>
+	/// The tractor trailers the same way (<see cref="TrafficTrucks"/>' room part): two states each, the tractor's and the trailer's.
 	/// Alone none of this runs: there is no room, every car is nearest here and nothing is handed on.
 	/// </summary>
 	internal sealed partial class TrafficCars
@@ -64,6 +65,7 @@ namespace HalfGripOpenWorld
 		private void WireBodies(TrafficRoom r)
 		{
 			r.BodyCame = BodyCame;
+			r.TyreCame = TyreCame;
 			r.Damaged = (car, amount) =>
 			{
 				TrafficBody b = OwnBody(car);
@@ -71,6 +73,13 @@ namespace HalfGripOpenWorld
 				{
 					hitsIn++;
 					b.Damage(amount);
+					return;
+				}
+				TruckBody t = OwnTruck(car);
+				if (t != null)
+				{
+					hitsIn++;
+					t.Damage(amount);
 				}
 			};
 		}
@@ -143,6 +152,7 @@ namespace HalfGripOpenWorld
 					AddState(b.Car, b, true, false);
 				}
 			}
+			TruckStates();
 			room.SendStates(now, outStates);
 		}
 
@@ -184,6 +194,11 @@ namespace HalfGripOpenWorld
 		/// </summary>
 		private void BodyCame(ulong from, TrafficRoom.State s)
 		{
+			if (live != null && s.Car >= 0 && s.Car < live.Count && live.Truck(s.Car))
+			{
+				TruckCame(from, s);
+				return;
+			}
 			if (live == null || s.Car < 0 || s.Car >= live.Count || !live.HasBodyOf(s.Car, from) || OwnBody(s.Car) != null)
 			{
 				return;
@@ -315,6 +330,7 @@ namespace HalfGripOpenWorld
 			{
 				remote.Remove(c);
 			}
+			TruckStandIns(real, cx, cz, show);
 			if (!show)
 			{
 				return;
@@ -326,6 +342,14 @@ namespace HalfGripOpenWorld
 				if (a == null || !a.Driven || live.DriverOf(c) != live.Local || bodies.ContainsKey(c) || waying.ContainsKey(c) || standing.ContainsKey(c)
 					|| live.Taking(c) || live.Giving(c) || live.Losing(c) || remote.ContainsKey(c))
 				{
+					continue;
+				}
+				if (live.Truck(c))
+				{
+					if (!truckBodies.ContainsKey(c) && !remoteTrucks.ContainsKey(c))
+					{
+						AdoptTruck(now, c, a);
+					}
 					continue;
 				}
 				Adopt(now, c, a);
@@ -428,6 +452,7 @@ namespace HalfGripOpenWorld
 				}
 			}
 			remoteWrecks.Clear();
+			ClearTruckStandIns();
 			burntOut.Clear();
 		}
 
@@ -439,7 +464,64 @@ namespace HalfGripOpenWorld
 				return "";
 			}
 			return "; room: " + (room.IsHost ? "host" : "behind " + drawBehind.ToString("0.00") + " s, " + room.BundlesWaiting + " bundles waiting") + ", stand-ins " + remote.Count
-				+ " (made " + standInsMade + ", states in " + room.BodiesIn + "), handed in " + handedIn + " and out " + handedOut + ", hits sent " + hitsOut + " and taken " + hitsIn;
+				+ " and " + remoteTrucks.Count + " trucks (made " + standInsMade + ", states in " + room.BodiesIn + "), handed in " + handedIn + " and out " + handedOut + ", hits sent " + hitsOut + " and taken " + hitsIn;
+		}
+	}
+
+	/// <summary>
+	/// A physics car's tyre shot out (the game's <see cref="CarTireDamage"/> bursting it: its wheel gone, its grip and spring off for its
+	/// <c>deadTime</c>, 45 s for the traffic's): in a room told to everybody, as a truck's is (<see cref="TrafficRoom.Tyre"/>), so the machine
+	/// driving it feels it and every machine drawing it shows it, not only the one that shot it.
+	/// </summary>
+	[HarmonyLib.HarmonyPatch(typeof(CarTireDamage), "Burst")]
+	internal static class TrafficTyrePatch
+	{
+		/// <summary>Set while a burst from the room is applied, so it isn't told to the room again.</summary>
+		private static bool fromRoom;
+		private static System.Reflection.MethodInfo burst, bind;
+
+		private static void Postfix(CarTireDamage __instance, int index)
+		{
+			try
+			{
+				if (!fromRoom && __instance != null && __instance.TryGetComponent(out TrafficBody b) && b.Car >= 0)
+				{
+					b.Owner?.TyreShot(b.Car, index);
+				}
+			}
+			catch (Exception e)
+			{
+				Mod.Log.LogWarning("A car's tyre could not be told to the room: " + e.Message);
+			}
+		}
+
+		/// <summary>Car <paramref name="body"/>'s tyre <paramref name="wheel"/> burst as another machine says (unless it is burst already).</summary>
+		internal static void BurstFromRoom(TrafficBody body, int wheel)
+		{
+			try
+			{
+				if (body == null || body.Cc == null || body.Cc.wheels == null || wheel < 0 || wheel >= body.Cc.wheels.Length
+					|| body.Cc.wheels[wheel] == null || body.Cc.wheels[wheel].deadTime > 0f || !body.TryGetComponent(out CarTireDamage tyres))
+				{
+					return;
+				}
+				bind ??= HarmonyLib.AccessTools.Method(typeof(CarTireDamage), "Bind");
+				burst ??= HarmonyLib.AccessTools.Method(typeof(CarTireDamage), "Burst");
+				if (bind == null || burst == null || !(bind.Invoke(tyres, null) is bool bound) || !bound)
+				{
+					return;
+				}
+				fromRoom = true;
+				burst.Invoke(tyres, new object[] { wheel });
+			}
+			catch (Exception e)
+			{
+				Mod.Log.LogWarning("A car's tyre from the room could not be burst: " + e.Message);
+			}
+			finally
+			{
+				fromRoom = false;
+			}
 		}
 	}
 }

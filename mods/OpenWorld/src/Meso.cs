@@ -360,6 +360,59 @@ namespace HalfGripOpenWorld
 			return Along(cwOf[cn.To], cn.Join) + Lanes.Axle;
 		}
 
+		// ---- each car's size -------------------------------------------------------------------------------------------------
+
+		/// <summary>Car <paramref name="car"/>'s length nose to tail: a car's, or a tractor trailer's (<see cref="Schedules.Car.Truck"/>).</summary>
+		internal double LengthOf(int car)
+		{
+			return Day[car].Truck ? Traffic.TruckLength : Traffic.CarLength;
+		}
+
+		/// <summary>How much longer than a car car <paramref name="car"/> is: what its tail trails behind where a car's would be (0 for a car).</summary>
+		internal double Extra(int car)
+		{
+			return Day[car].Truck ? Traffic.TruckLength - Traffic.CarLength : 0.0;
+		}
+
+		/// <summary>How many cars' room (<see cref="Jam"/>) car <paramref name="car"/> takes standing in a queue: 1, or a tractor trailer's 5.</summary>
+		internal int Slots(int car)
+		{
+			return Day[car].Truck ? TruckSlots : 1;
+		}
+
+		/// <summary>A tractor trailer standing in a queue: its length and the standing gap, in cars' room.</summary>
+		internal static readonly int TruckSlots = (int)Math.Ceiling((Traffic.TruckLength + Jam - Traffic.CarLength) / Jam);
+
+		/// <summary>The room lane <paramref name="lane"/>'s queue takes up, in cars (<see cref="Slots"/>): what its <see cref="Queue.Storage"/> is measured against.</summary>
+		internal int Used(int lane)
+		{
+			int n = 0;
+			foreach (int k in Queues[lane].Cars)
+			{
+				n += Slots(k);
+			}
+			return n;
+		}
+
+		/// <summary>
+		/// Whether lane <paramref name="lane"/> has no room for car <paramref name="car"/> (-1: a car) to come into its queue. An empty lane
+		/// always has: a tractor trailer onto a lane shorter than it (the trunk's between two junctions close together) stands with its tail
+		/// back through the junction behind, as a real one does, and the cars there see it in the box.
+		/// </summary>
+		internal bool Full(int lane, int car = -1)
+		{
+			int used = Used(lane);
+			return used > 0 && used + (car >= 0 ? Slots(car) : 1) > Queues[lane].Storage;
+		}
+
+		/// <summary>When the stop line behind a car <paramref name="car"/> that went over it now at <paramref name="v0"/> onto connector <paramref name="c"/> is clear
+		/// for the next as if a car had gone: a tractor trailer's tail takes its extra length to follow it over.</summary>
+		private double ExitAt(int car, Lanes.Connector c, double v0)
+		{
+			double extra = Extra(car);
+			return extra <= 0.0 ? Now : Now + Driver.Soonest(extra, v0, c.Limit);
+		}
+
 		// ---- building ------------------------------------------------------------------------------------------------------
 
 		private Meso(Schedules plans)
@@ -423,7 +476,8 @@ namespace HalfGripOpenWorld
 			if (c.Through)
 			{
 				int cw = 2 * c.Start.Edge + (c.Way > 0 ? 0 : 1);
-				int prefer = i % 3 == 2 ? 1 : 0;
+				// A tractor trailer keeps to the outer lane (trucks keep right).
+				int prefer = c.Truck ? 0 : i % 3 == 2 ? 1 : 0;
 				v.Mode = Mode.Driving;
 				int lane = cwLanes[cw][Math.Min(prefer, Throughs(cw) - 1)];
 				v.Path.Clear();
@@ -594,7 +648,7 @@ namespace HalfGripOpenWorld
 			}
 			int cw = v.Path.Count > 0 ? cwOf[Lanes.Connectors[v.Path[0]].From] : FirstCw;
 			int lane = ExitLane(v, cw);
-			bool full = Queues[lane].Cars.Count >= Queues[lane].Storage
+			bool full = Full(lane, v.Car)
 				|| (Near != null && Near.LaneMicro[lane] && !Near.CanPullOut(lane, Along(cw, v.ParkedAt.S)));
 			if (v.TriedOut < 0.0)
 			{
@@ -790,11 +844,11 @@ namespace HalfGripOpenWorld
 			EdgeCount[cwOf[lane] >> 1]++;
 		}
 
-		/// <summary>For the micro level: car <paramref name="v"/> went over lane <paramref name="lane"/>'s stop line now (what routes are worked out on).</summary>
-		internal void Crossed(int lane, Vehicle v, int c)
+		/// <summary>For the micro level: car <paramref name="v"/> went over lane <paramref name="lane"/>'s stop line now at <paramref name="speed"/> (what routes are worked out on).</summary>
+		internal void Crossed(int lane, Vehicle v, int c, double speed)
 		{
 			Queue q = Queues[lane];
-			q.LastExit = Now;
+			q.LastExit = c >= 0 ? ExitAt(v.Car, Lanes.Connectors[c], speed) : Now;
 			double lost = Now - v.Entered - LaneFree(v, lane, c);
 			q.Delay += (Math.Max(0.0, lost) - q.Delay) * Smooth;
 			LaneExits[lane]++;
@@ -883,7 +937,7 @@ namespace HalfGripOpenWorld
 				Lanes.Connector cn = Lanes.Connectors[c];
 				double held = h.HeldSince >= 0.0 ? Now - h.HeldSince : 0.0;
 				q.LongestHeld = Math.Max(q.LongestHeld, held);
-				q.LastExit = Now;
+				q.LastExit = ExitAt(h.Car, cn, v0);
 				double lost = Now - h.Entered - LaneFree(h, l, c);
 				q.Delay += (Math.Max(0.0, lost) - q.Delay) * Smooth;
 				LaneExits[l]++;
@@ -970,7 +1024,7 @@ namespace HalfGripOpenWorld
 				light = true;
 				return false;
 			}
-			if (Queues[target].Cars.Count >= Queues[target].Storage || (Near != null && Near.LaneMicro[target] && !Near.Room(target, c)))
+			if (Full(target, h.Car) || (Near != null && Near.LaneMicro[target] && !Near.Room(target, c)))
 			{
 				return false;
 			}
@@ -1029,7 +1083,7 @@ namespace HalfGripOpenWorld
 			double[] due = dueAt;
 			for (int k = 0; k <= Points; k++)
 			{
-				due[k] = p.T + PassAt(oc, p.V0, o1 * k / Points + Jam) - Now;
+				due[k] = p.T + PassAt(oc, p.V0, o1 * k / Points + Jam + Extra(p.Car)) - Now;
 			}
 			bool Ok(double v)
 			{
@@ -1135,13 +1189,14 @@ namespace HalfGripOpenWorld
 				int o = meA ? area.B : area.A;
 				double my0 = Math.Max(0.0, meA ? area.A0 : area.B0), my1 = Math.Max(0.0, meA ? area.A1 : area.B1);
 				double o0 = Math.Max(0.0, meA ? area.B0 : area.A0), o1 = Math.Max(0.0, meA ? area.B1 : area.A1);
-				double myIn = Now + PassAt(cn, v0, my0), myOut = Now + PassAt(cn, v0, my1);
+				// (A tractor trailer is in an area until its tail is out: its extra length on.)
+				double myIn = Now + PassAt(cn, v0, my0), myOut = Now + PassAt(cn, v0, my1 + Extra(h.Car));
 				List<Pass> ps = passes[o];
 				for (int k = ps.Count - 1; k >= 0; k--)
 				{
 					Pass p = ps[k];
 					Lanes.Connector pc = Lanes.Connectors[o];
-					double oOut = p.T + PassAt(pc, p.V0, o1);
+					double oOut = p.T + PassAt(pc, p.V0, o1 + Extra(p.Car));
 					double oIn = p.T + PassAt(pc, p.V0, o0);
 					if (oIn < myOut + Margin && myIn < oOut + Margin)
 					{
@@ -1198,7 +1253,7 @@ namespace HalfGripOpenWorld
 						continue;
 					}
 					int gt = Target(gv, o, gv.Next + 1);
-					if (Queues[gt].Cars.Count >= Queues[gt].Storage)
+					if (Full(gt, k))
 					{
 						// It can't go itself (no room past the junction): no need to wait for it.
 						continue;
@@ -2073,7 +2128,7 @@ namespace HalfGripOpenWorld
 				{
 					break;
 				}
-				ahead += Cars[k].Ready <= Now && !Cars[k].Ends && !Cars[k].Micro ? 1 : 0;
+				ahead += Cars[k].Ready <= Now && !Cars[k].Ends && !Cars[k].Micro ? Slots(k) : 0;
 			}
 			along = Math.Min(free, Math.Min(v.Ends ? v.DestAlong : reach[lane], reach[lane] - ahead * Jam));
 			return true;
@@ -2097,7 +2152,7 @@ namespace HalfGripOpenWorld
 			{
 				return why + ": red";
 			}
-			if (Queues[target].Cars.Count >= Queues[target].Storage)
+			if (Full(target, i))
 			{
 				return why + ": no room";
 			}

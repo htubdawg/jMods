@@ -40,6 +40,16 @@ namespace HalfGripOpenWorld
 		/// <summary>A car's length and width (the game's enemy cars are about 14 by 5.4).</summary>
 		internal const double CarLength = 14.0;
 
+		/// <summary>
+		/// A tractor trailer's length nose to tail (units): the model's (<c>tools/truck</c>) day cab 5.66 m ahead of its drive tandem, the
+		/// 53-foot van's tail 15.24 m behind its kingpin, which sits 0.15 m ahead of the tandem: 20.75 m. Its width is a car's near enough
+		/// (2.59 m against the enemy car's 1.64; the lanes' conflict areas are swept for a car: see <see cref="Conflicts"/>).
+		/// </summary>
+		internal const double TruckLength = 20.75 * 3.3;
+
+		/// <summary>A tractor trailer's width (units): 102 inches.</summary>
+		internal const double TruckWide = 2.59 * 3.3;
+
 		// ---- the graph ---------------------------------------------------------------------------------------------------------
 
 		/// <summary>A stretch of road between two junctions (or a junction and a dead end): road <see cref="Road"/> from Sa to Sb.</summary>

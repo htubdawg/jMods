@@ -234,8 +234,8 @@ namespace HalfGripOpenWorld
 		internal const double HighwayBoxBack = 200.0;
 
 		/// <summary>
-		/// The middle of a carriageway of the trunk road, from its centre line: the road is 80 across, a grass median 24 wide in the
-		/// middle, a shoulder of 2 each side of it, two lanes of 11 each side and a shoulder of 4 outside them (TrunkLanes, RoadMesh's texture).
+		/// The middle of a carriageway of the trunk road, from its centre line: the road is TrunkLanes.Width across, a grass median 24 wide in the
+		/// middle, a shoulder of 2 each side of it, two lanes of 11 each side and a shoulder of 10 outside them (room to park) (TrunkLanes, RoadMesh's texture).
 		/// </summary>
 		internal const double Carriageway = TrunkLanes.Carriageway;
 

@@ -18,6 +18,22 @@ namespace HalfGripOpenWorld
 			public double X, Z, Hx, Hz, Vx, Vz, HalfLong, HalfWide;
 		}
 
+		/// <summary>
+		/// A deer as a body in the road (the owner, 2026-12-01: the traffic stops for deer near a player): half its length, and half a
+		/// width wider than it is (the drivers give a deer room, and a narrow body between two lanes' lines would block neither), and the
+		/// seconds ahead its way is given too, standing (a driver brakes for a deer about to step out, and stops short of where it will be
+		/// rather than follow it across). The game gives the deer on the roads near each player (<c>Deer.RoadBodies</c>).
+		/// </summary>
+		internal const double DeerHalfLong = 3.3, DeerHalfWide = 2.5;
+		internal static readonly double[] DeerAhead = { 0.0, 0.8, 1.6, 2.4, 3.2, 4.0 };
+
+		/// <summary>Deer at (x, z) facing <paramref name="yaw"/> (radians from +x toward +z) at <paramref name="speed"/>, as a body: moving if <paramref name="now"/>, else where it will be, standing.</summary>
+		internal static Body DeerBody(double x, double z, double yaw, double speed, bool now)
+		{
+			double hx = DetMath.Cos(yaw), hz = DetMath.Sin(yaw);
+			return new Body { X = x, Z = z, Hx = hx, Hz = hz, Vx = now ? hx * speed : 0.0, Vz = now ? hz * speed : 0.0, HalfLong = DeerHalfLong, HalfWide = DeerHalfWide };
+		}
+
 		/// <summary>The bodies the drivers see this step (the game puts the player's car here).</summary>
 		internal readonly List<Body> Bodies = new List<Body>();
 
@@ -273,9 +289,9 @@ namespace HalfGripOpenWorld
 		/// Whether a car with its front at <paramref name="x"/> going <paramref name="v"/> may change into lane <paramref name="to"/> for the
 		/// bodies on it: none alongside it, none ahead it would have to brake harder than <see cref="Driver.SafeBrake"/> for; its acceleration
 		/// in the new lane (<paramref name="accNew"/>, MOBIL's) lowered for the nearest ahead, so a lane with a wreck in it isn't one worth
-		/// moving into (a through car moved right into a wreck's lane 120 short of it and couldn't stop).
+		/// moving into (a through car moved right into a wreck's lane 120 short of it and couldn't stop). <paramref name="len"/>: the car's length.
 		/// </summary>
-		private bool BodiesLetChange(int to, double x, double v, double limit, ref double accNew)
+		private bool BodiesLetChange(int to, double x, double v, double limit, double len, ref double accNew)
 		{
 			foreach ((int bl, int bc, double rear, double front, double bv) in blocks)
 			{
@@ -283,7 +299,7 @@ namespace HalfGripOpenWorld
 				{
 					continue;
 				}
-				if (front > x - Traffic.CarLength - Driver.Gap0 && rear < x + Driver.Gap0)
+				if (front > x - len - Driver.Gap0 && rear < x + Driver.Gap0)
 				{
 					return false;
 				}

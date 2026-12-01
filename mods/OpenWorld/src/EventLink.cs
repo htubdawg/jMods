@@ -197,6 +197,31 @@ namespace HalfGripOpenWorld
 			}
 		}
 
+		/// <summary>The guard rail's broken panels (<see cref="RailRoom"/>), in a room only, told apart by their first byte (<see cref="RailRoom.Tag"/>).</summary>
+		internal static void RailToHost(byte[] data)
+		{
+			if (InRoom && ctx != null && !ctx.Net.SendToHost(data))
+			{
+				Mod.Log.LogWarning("Guard rail: a message could not be sent to the room's host");
+			}
+		}
+
+		internal static void RailToAll(byte[] data)
+		{
+			if (InRoom && ctx != null)
+			{
+				ctx.Net.Send(data);
+			}
+		}
+
+		internal static void RailToOne(ulong to, byte[] data)
+		{
+			if (InRoom && ctx != null)
+			{
+				ctx.Net.Send(data, to);
+			}
+		}
+
 		private static void Received(ulong from, byte[] data)
 		{
 			try
@@ -209,6 +234,11 @@ namespace HalfGripOpenWorld
 				if (data != null && data.Length > 0 && data[0] == TrafficRoom.Tag)
 				{
 					TrafficRoom.Received(from, data);
+					return;
+				}
+				if (data != null && data.Length > 0 && data[0] == RailRoom.Tag)
+				{
+					RailRoom.Received(from, data);
 					return;
 				}
 				bool sync = EventRoom.IsSync(data);

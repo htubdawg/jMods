@@ -128,7 +128,7 @@ namespace HalfGripOpenWorld
 			// Half widths: a lane is 11 units (a car is about 5.4 wide). Trunk: two carriageways of two lanes either side of a grass
 			// median 24 wide (left-turn bays cut into it at the junctions), a paved shoulder of 4 outside each (TrunkLanes). 66 across
 			// until 0.34.0; then a median of 10 and shoulders a lane wide for the junctions' deceleration and acceleration lanes.
-			new Class { Half = 40.0, Grade = 0.05, Window = 40, Keep = 6, Rounds = 4, Soft = 0.035, Steep = 8.0, Bank = 160.0 },
+			new Class { Half = TrunkLanes.Half, Grade = 0.05, Window = 40, Keep = 6, Rounds = 4, Soft = 0.035, Steep = 8.0, Bank = 160.0 },
 			new Class { Half = 14.0, Grade = 0.07, Window = 22, Keep = 4, Rounds = 3, Soft = 0.05, Steep = 5.0, Bank = 120.0 },
 			new Class { Half = 12.0, Grade = 0.09, Window = 14, Keep = 3, Rounds = 3, Soft = 0.07, Steep = 3.0, Bank = 90.0 },
 			new Class { Half = 10.0, Grade = 0.11, Window = 3, Keep = 1, Rounds = 2, Soft = 0.09, Steep = 2.0, Bank = 30.0 },
@@ -357,7 +357,9 @@ namespace HalfGripOpenWorld
 				trunk = Extend(trunk, true);
 				trunk = Extend(trunk, false);
 				Spawn(trunk, towns.Count > 0 ? towns[0] : null);
+				Round(trunk);
 			}
+			bool onLink = false;
 			for (int t = 0; t < towns.Count; t++)
 			{
 				List<Road> link = RouteToNetwork(RoadKind.Primary, towns[t].Name + " link", towns[t].X, towns[t].Z, RoadKind.Trunk);
@@ -365,7 +367,12 @@ namespace HalfGripOpenWorld
 				if (t == 0 && link.Count > 0)
 				{
 					SpawnOnLink(link[0], towns[0]);
+					onLink = true;
 				}
+			}
+			if (trunk != null && !onLink)
+			{
+				LevelGrid(trunk);
 			}
 
 			// 2. Main roads: the Gabriel graph of towns and villages (and the north gate), strongest links first.
@@ -1997,21 +2004,11 @@ namespace HalfGripOpenWorld
 		private static void Dry(Road road, double grade)
 		{
 			int n = road.Count;
-			double[] floor = new double[n];
+			double[] floor = DryFloor(road);
 			bool any = false;
 			for (int i = 0; i < n; i++)
 			{
-				floor[i] = double.MinValue;
-				Side(road, i, out double sx, out double sz);
-				foreach (double f in new[] { -1.0, 0.0, 1.0 })
-				{
-					double w = Rivers.DrawnWater(road.X[i] + sx * road.Half * f, road.Z[i] + sz * road.Half * f);
-					if (!double.IsNaN(w) && w + DryClear > floor[i])
-					{
-						floor[i] = w + DryClear;
-						any |= floor[i] > road.Y[i];
-					}
-				}
+				any |= floor[i] > road.Y[i];
 			}
 			if (!any)
 			{
@@ -2028,6 +2025,170 @@ namespace HalfGripOpenWorld
 			for (int i = 0; i < n; i++)
 			{
 				road.Y[i] = Math.Max(road.Y[i], floor[i]);
+			}
+		}
+
+		/// <summary>
+		/// The least height each sample of the road may have to stay <see cref="DryClear"/> over the highest water drawn across its
+		/// paving (<see cref="Dry"/>), or double.MinValue where no water is drawn there.
+		/// </summary>
+		private static double[] DryFloor(Road road)
+		{
+			int n = road.Count;
+			double[] floor = new double[n];
+			for (int i = 0; i < n; i++)
+			{
+				floor[i] = double.MinValue;
+				Side(road, i, out double sx, out double sz);
+				foreach (double f in new[] { -1.0, 0.0, 1.0 })
+				{
+					double w = Rivers.DrawnWater(road.X[i] + sx * road.Half * f, road.Z[i] + sz * road.Half * f);
+					if (!double.IsNaN(w) && w + DryClear > floor[i])
+					{
+						floor[i] = w + DryClear;
+					}
+				}
+			}
+			return floor;
+		}
+
+		/// <summary>
+		/// How stiffly <see cref="Round"/> bends the trunk's profile, against how closely it keeps to the heights it had (samples 8
+		/// apart): enough that a change from level to the full 5% is spread over about 400 units (120 m), as a vertical curve.
+		/// </summary>
+		private const double RoundStiffness = 40000.0;
+
+		/// <summary>How far in from each end the trunk's way into its tunnel stays level: the wrap loads that much of the far end's
+		/// ground (<see cref="Wrap.Preload"/>) and puts the car on it at the road's height there.</summary>
+		private const double RoundKeepEnds = 700.0;
+
+		/// <summary>
+		/// Rounds off the trunk's profile into vertical curves. Every height step (<see cref="Hold"/>, <see cref="Dry"/>, the ways
+		/// into the tunnels) leaves a plain corner where the grade changes, from level to 5% between two samples 8 apart,
+		/// and at speed each one threw the car up or dropped it like a ramp. The heights are fitted afresh, as close to the old ones as
+		/// they can be while bending little (least squares on the heights and their second differences, solved directly as a banded
+		/// system), with the outer <see cref="RoundKeepEnds"/> of each end and any bridge deck held where they are, and no sample let under its water floor (<see cref="DryFloor"/>: those that would
+		/// be are held on it and the fit made again). Done before any other road is built, so the roads meeting the trunk are seated on
+		/// its rounded heights, and its ground follows.
+		/// </summary>
+		private static void Round(Road road)
+		{
+			int n = road.Count;
+			if (n < 5)
+			{
+				return;
+			}
+			double[] old = (double[])road.Y.Clone();
+			double[] floor = DryFloor(road);
+			bool[] held = new bool[n];
+			int keep = (int)(RoundKeepEnds / Step);
+			for (int i = 0; i < n; i++)
+			{
+				held[i] = i <= keep || i >= n - 1 - keep || road.Bridge[i] || road.Over[i];
+			}
+			double[] value = (double[])old.Clone();
+			double[] y = new double[n];
+			for (int pass = 0; pass < 40; pass++)
+			{
+				Fit(old, held, value, RoundStiffness, y);
+				bool under = false;
+				for (int i = 0; i < n; i++)
+				{
+					if (!held[i] && y[i] < floor[i] - 1e-6)
+					{
+						held[i] = true;
+						value[i] = floor[i];
+						under = true;
+					}
+				}
+				if (!under)
+				{
+					break;
+				}
+			}
+			Array.Copy(y, road.Y, n);
+		}
+
+		/// <summary>
+		/// Least squares on heights: the <paramref name="y"/> minimising the sum of (y - <paramref name="target"/>)² plus
+		/// <paramref name="stiffness"/> times the sum of second differences squared, the <paramref name="held"/> samples fixed at
+		/// <paramref name="value"/>. The normal equations are symmetric and five-banded; the held samples are moved to the right-hand
+		/// side, which keeps them so, and the rest solved by a banded LDLᵀ. Plain arithmetic, so every machine gets the same heights.
+		/// </summary>
+		private static void Fit(double[] target, bool[] held, double[] value, double stiffness, double[] y)
+		{
+			int n = target.Length;
+			double[] d0 = new double[n], d1 = new double[n], d2 = new double[n], rhs = new double[n];
+			for (int i = 0; i < n; i++)
+			{
+				d0[i] = 1.0;
+				rhs[i] = target[i];
+			}
+			// Each second difference (i-1, i, i+1) with weights (1, -2, 1) adds stiffness * w_a * w_b to the matrix at (a, b).
+			for (int k = 1; k + 1 < n; k++)
+			{
+				d0[k - 1] += stiffness;
+				d0[k] += 4.0 * stiffness;
+				d0[k + 1] += stiffness;
+				d1[k - 1] -= 2.0 * stiffness;
+				d1[k] -= 2.0 * stiffness;
+				d2[k - 1] += stiffness;
+			}
+			// Held samples: their columns to the right-hand side, their rows the identity.
+			for (int j = 0; j < n; j++)
+			{
+				if (!held[j])
+				{
+					continue;
+				}
+				double v = value[j];
+				if (j - 2 >= 0 && !held[j - 2]) rhs[j - 2] -= d2[j - 2] * v;
+				if (j - 1 >= 0 && !held[j - 1]) rhs[j - 1] -= d1[j - 1] * v;
+				if (j + 1 < n && !held[j + 1]) rhs[j + 1] -= d1[j] * v;
+				if (j + 2 < n && !held[j + 2]) rhs[j + 2] -= d2[j] * v;
+				d0[j] = 1.0;
+				rhs[j] = v;
+				if (j - 2 >= 0) d2[j - 2] = 0.0;
+				if (j - 1 >= 0) d1[j - 1] = 0.0;
+				d1[j] = 0.0;
+				d2[j] = 0.0;
+			}
+			// LDLᵀ with L unit lower triangular, two bands: l1[i] = L[i+1][i], l2[i] = L[i+2][i].
+			double[] dd = new double[n], l1 = new double[n], l2 = new double[n];
+			for (int i = 0; i < n; i++)
+			{
+				double d = d0[i];
+				if (i >= 1) d -= l1[i - 1] * l1[i - 1] * dd[i - 1];
+				if (i >= 2) d -= l2[i - 2] * l2[i - 2] * dd[i - 2];
+				dd[i] = d;
+				if (i + 1 < n)
+				{
+					double e = d1[i];
+					if (i >= 1) e -= l2[i - 1] * l1[i - 1] * dd[i - 1];
+					l1[i] = e / d;
+				}
+				if (i + 2 < n)
+				{
+					l2[i] = d2[i] / d;
+				}
+			}
+			for (int i = 0; i < n; i++)
+			{
+				double v = rhs[i];
+				if (i >= 1) v -= l1[i - 1] * y[i - 1];
+				if (i >= 2) v -= l2[i - 2] * y[i - 2];
+				y[i] = v;
+			}
+			for (int i = 0; i < n; i++)
+			{
+				y[i] /= dd[i];
+			}
+			for (int i = n - 1; i >= 0; i--)
+			{
+				double v = y[i];
+				if (i + 1 < n) v -= l1[i] * y[i + 1];
+				if (i + 2 < n) v -= l2[i] * y[i + 2];
+				y[i] = v;
 			}
 		}
 
@@ -5264,6 +5425,12 @@ namespace HalfGripOpenWorld
 						break;
 					}
 				}
+				// A street, track, path or drive (none joins the trunk) stops short of running alongside it on its paving or verge, with room for a bank between (the trunk takes no streets, and its outer
+				// shoulder is wide: a village street once ran on to its edge and took its height in steps).
+				if ((kind == RoadKind.Street || Unpaved(kind)) && segments.Snap(nx, nz, TrunkLanes.Half + Classes[(int)kind].Half + Verge * 2.0 + 12.0, -1, out double _, out double _, out double _, RoadKind.Trunk))
+				{
+					break;
+				}
 				// Near a road (not the one it left, at first): join it.
 				if (!first && segments.Snap(nx, nz, 40.0, steered ? from : -1, out double sx, out double sz, out double sy, stops))
 				{
@@ -5427,7 +5594,12 @@ namespace HalfGripOpenWorld
 			SpawnPair = -14.0;
 		}
 
-		/// <summary>The spawn: on the trunk road where it passes closest to the main town, in the inner eastbound lane, on a level stretch.</summary>
+		/// <summary>
+		/// The spawn on the trunk road where it passes closest to the main town, in the inner eastbound lane: only a fallback, as the
+		/// spawn moves onto the main town's road in (<see cref="SpawnOnLink"/>) once that is built, so the trunk is levelled for it
+		/// (<see cref="LevelGrid"/>) only if it stays here; levelled always, it left a dead-level stretch nobody used, with plain corners
+		/// at its ends.
+		/// </summary>
 		private static void Spawn(Road trunk, Places.Place town)
 		{
 			int i = trunk.Count / 2;
@@ -5450,8 +5622,24 @@ namespace HalfGripOpenWorld
 			double d = Math.Sqrt(dirX * dirX + dirZ * dirZ);
 			SpawnDirX = dirX / d;
 			SpawnDirZ = dirZ / d;
-			// Dead level from 20 samples behind to 12 ahead: the grid, the spawn and the start lights. The Multiplayer mod puts every car
-			// at one fixed height on the grid, which must not be under the road anywhere along it.
+			trunkSpawn = i;
+			// Right of the direction of travel: (dz, -dx), in the middle of the inner lane.
+			const double lane = TrunkLanes.InnerMid;
+			SpawnX = trunk.X[i] + SpawnDirZ * lane;
+			SpawnZ = trunk.Z[i] - SpawnDirX * lane;
+			SpawnY = trunk.Y[i];
+		}
+
+		/// <summary>The trunk's sample the fallback spawn is at (<see cref="Spawn"/>).</summary>
+		private static int trunkSpawn;
+
+		/// <summary>
+		/// Levels the trunk for the fallback spawn: dead level from 20 samples behind it to 12 ahead, the grid, the spawn and the start
+		/// lights. The Multiplayer mod puts every car at one fixed height on the grid, which must not be under the road anywhere along it.
+		/// </summary>
+		private static void LevelGrid(Road trunk)
+		{
+			int i = trunkSpawn;
 			int a = Math.Max(0, i - 20), b = Math.Min(trunk.Count - 1, i + 12);
 			double level = trunk.Y[i];
 			for (int k = a; k <= b; k++)
@@ -5461,10 +5649,6 @@ namespace HalfGripOpenWorld
 				trunk.Over[k] = false;
 			}
 			Hold(trunk, Classes[0].Grade, 0, trunk.Count - 1);
-			// Right of the direction of travel: (dz, -dx), in the middle of the inner lane.
-			const double lane = TrunkLanes.InnerMid;
-			SpawnX = trunk.X[i] + SpawnDirZ * lane;
-			SpawnZ = trunk.Z[i] - SpawnDirX * lane;
 			SpawnY = level;
 		}
 
@@ -5875,6 +6059,33 @@ namespace HalfGripOpenWorld
 				}
 			}
 			return true;
+		}
+
+		/// <summary>Whether a road other than <paramref name="own"/> (paved or not; bridges' decks aside) has its edge within <paramref name="margin"/> of (x, z): the highway's guard rail stops short of it.</summary>
+		internal static bool NearOther(double x, double z, int own, double margin)
+		{
+			if (cellStart == null)
+			{
+				return false;
+			}
+			int c = CellOf(z) * Cells + CellOf(x);
+			for (int k = cellStart[c]; k < cellStart[c + 1]; k++)
+			{
+				long item = cellItems[k];
+				int r = (int)(item >> 32);
+				Road road = Roads[r];
+				int i = (int)(uint)item;
+				if (r == own || Deck(road, i))
+				{
+					continue;
+				}
+				Lines.Project(road.X, road.Z, i, x, z, out double _, out double d);
+				if (d - road.Half < margin)
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 
 		/// <summary>

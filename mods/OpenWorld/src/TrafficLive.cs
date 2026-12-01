@@ -1306,6 +1306,12 @@ namespace HalfGripOpenWorld
 		/// <summary>How many cars there are (every household's and the through cars).</summary>
 		internal int Count => M.Cars.Length;
 
+		/// <summary>Whether car <paramref name="i"/> is a tractor trailer (<see cref="Schedules.Car.Truck"/>): drawn and driven as one, not as the enemy car.</summary>
+		internal bool Truck(int i)
+		{
+			return M.Day[i].Truck;
+		}
+
 		/// <summary>
 		/// Car <paramref name="i"/> drawn at day second <paramref name="now"/>: between its last two poses, a step behind the clock. Its middle,
 		/// the way it faces (unit), its road's height (scene; NaN parked: the ground's) and what it is doing.

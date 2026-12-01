@@ -13,7 +13,8 @@ namespace HalfGripOpenWorld
 	///     (at a junction with a light, for the green arrow: <see cref="TrafficSignals"/>; else for a gap in the oncoming traffic);
 	///   - no deceleration or acceleration lanes on the shoulder and no median lanes to merge from: a car turning right slows in the outer
 	///     lane, one coming out of a side road waits at its line for a gap and crosses in one go (never standing in the median);
-	///   - K-rails (a concrete barrier down the middle) on a few stretches well away from any junction (<see cref="Rails"/>).
+	///   - K-rails on a few stretches well away from any junction (<see cref="Rails"/>): a concrete barrier along each carriageway's median
+	///     edge (<see cref="RoadMesh.KRailMid"/>; the owner, 2026-12-01: not down the middle of the median).
 	/// Each direction's bay is on its own side of the centre line, so a crossroads' two bays sit back to back. The lanes are paint over the
 	/// trunk's drawn median: <see cref="RoadMesh"/> draws them (and the rails), the traffic will drive them (<see cref="Lanes"/>).
 	/// </summary>
@@ -22,7 +23,7 @@ namespace HalfGripOpenWorld
 		/// <summary>The kind of every junction lane: a left-turn bay in the median (the shoulder lanes, kind 0, are gone).</summary>
 		internal const int Median = 1;
 
-		// ---- the cross-section (from the centre line out; the road is 80 across, as RoadMesh's texture) ----
+		// ---- the cross-section (from the centre line out; the road is Width across, as RoadMesh's texture) ----
 
 		/// <summary>Half the median (grass, flush): 24 across.</summary>
 		internal const double MedianHalf = 12.0;
@@ -32,6 +33,16 @@ namespace HalfGripOpenWorld
 		internal const double LaneWidth = 11.0;
 		/// <summary>The middle of the inner lane, of the outer lane, and the outer edge line, from the centre line.</summary>
 		internal const double InnerMid = MedianHalf + InnerShoulder + LaneWidth * 0.5, OuterMid = InnerMid + LaneWidth, EdgeLine = OuterMid + LaneWidth * 0.5;
+		/// <summary>
+		/// The paved shoulder outside the edge line: 10 units, about 3 m, wide enough for a car to pull over and park clear of the outer
+		/// lane all along the highway (the owner, 2026-12-01). It was 4 (the road 80 across) until 0.35.1.
+		/// </summary>
+		internal const double OuterShoulder = 10.0;
+		/// <summary>Half the paved road (the trunk's <see cref="Network"/> class half width): out to the edge line's outside, then the shoulder.</summary>
+		internal const double Half = 36.0 + OuterShoulder;
+		/// <summary>The road across, and its texture's width in texels (a unit each); how far the texture's columns moved from the 80-wide road's.</summary>
+		internal const int Width = (int)(Half * 2.0), Shift = (Width - 80) / 2;
+
 		/// <summary>The middle of a carriageway (between its two lanes), from the centre line.</summary>
 		internal const double Carriageway = MedianHalf + InnerShoulder + LaneWidth;
 		/// <summary>A left-turn bay's inner edge (beside the inner lane, where the yellow edge line was) and outer edge (by the centre line), and its middle.</summary>

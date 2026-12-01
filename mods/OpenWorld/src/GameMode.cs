@@ -118,7 +118,9 @@ namespace HalfGripOpenWorld
 			}
 			CallOut("BACK AT THE START");
 			double x = Network.SpawnX, z = Network.SpawnZ;
-			for (int n = 0; n < RespawnSlots; n++)
+			// Shoopz's bays (a full room's), or slots down the road without it.
+			int slots = Town.Shoopz != null ? Town.SpawnBays : RespawnSlots;
+			for (int n = 0; n < slots; n++)
 			{
 				WorldScene.GridSlot(n, out double sx, out double sz);
 				if (!Taken(others, Origin.Local(sx, 0f, sz)))

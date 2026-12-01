@@ -162,6 +162,8 @@ namespace HalfGripOpenWorld
 					case LotKind.Garage: kind = GarageKind.FillingStation; v = 34.0; name = lot.Place + " filling station"; break;
 					// The middle of the yard in front of the workshop's doors (the building starts 26 back).
 					case LotKind.Workshop: kind = GarageKind.Workshop; v = 13.0; name = lot.Place + " workshop"; break;
+					// Shoopz's: at the pumps, beside the outermost island on the left.
+					case LotKind.Shoopz: kind = GarageKind.FillingStation; u = Town.ShoopzGarageU; v = Town.ShoopzCanopyV; name = Names.Shoopz; break;
 					// Well in front of the vans and awnings along the back.
 					case LotKind.Service: kind = GarageKind.Service; v = lot.D * 0.3; name = Names.Rally + " service area"; break;
 					case LotKind.Paddock: kind = GarageKind.Paddock; v = lot.D * 0.3; name = Names.HillClimb + " paddock"; break;

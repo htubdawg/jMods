@@ -26,6 +26,12 @@ namespace HalfGripOpenWorld
 		/// church: where the cars that come to them stand (sized to them, see <see cref="Town.CarParks"/>).
 		/// </summary>
 		CarPark = 8,
+		/// <summary>
+		/// Shoopz, the filling station at the spawn: a level lot beside the main town's road in, a canopy over six pump islands by the road,
+		/// two rows of bays nosed in towards the store behind (every player's start, <see cref="Town.SpawnBay"/>), the store at the back.
+		/// Kept from the traffic (no place to go to, no bays to park in).
+		/// </summary>
+		Shoopz = 9,
 	}
 
 	/// <summary>
@@ -97,6 +103,7 @@ namespace HalfGripOpenWorld
 				case LotKind.Market: w = 150.0; d = 70.0; rough = 5.0; return;
 				// The biggest (each lot's own size is kept on it, Lot.W and Lot.D).
 				case LotKind.CarPark: w = CarParkWidth(CarParkAisles); d = CarParkDepth(CarParkMost); rough = 5.0; return;
+				case LotKind.Shoopz: w = ShoopzW; d = ShoopzD; rough = 9.0; return;
 				default: w = 64.0; d = 64.0; rough = 5.0; return;
 			}
 		}
@@ -120,6 +127,7 @@ namespace HalfGripOpenWorld
 				case LotKind.Market: w = 0.0; v0 = 70.0; d = 0.0; return;
 				// No building: bays to the back.
 				case LotKind.CarPark: w = 0.0; v0 = 1e4; d = 0.0; return;
+				case LotKind.Shoopz: w = ShoopzStoreW; v0 = ShoopzStoreV; d = ShoopzStoreD; return;
 				default: w = 26.0; v0 = 44.0; d = 16.0; return;
 			}
 		}
@@ -138,7 +146,9 @@ namespace HalfGripOpenWorld
 			index = null;
 			List<Lot> found = new List<Lot>();
 			Dictionary<Places.Place, int> count = new Dictionary<Places.Place, int>();
-			// Each town's market place first, exactly where the town's plan kept ground for it (see Network.ReserveMarket).
+			// Shoopz before anything else: the players start in its bays, so the spawn moves there (and the world's lift with it).
+			Shoopz = PlaceShoopz(found);
+			// Each town's market place, exactly where the town's plan kept ground for it (see Network.ReserveMarket).
 			foreach ((Network.Road road, double mx, double mz, int side) in Network.Markets)
 			{
 				int r = Network.Roads.IndexOf(road);
@@ -247,6 +257,130 @@ namespace HalfGripOpenWorld
 			}
 			Lots.AddRange(found);
 			Index();
+		}
+
+		// ---- Shoopz ------------------------------------------------------------------------------------------------------------
+
+		/// <summary>
+		/// The filling station at the spawn (<see cref="LotKind.Shoopz"/>), or null if it found no room (the players then start on the road,
+		/// as they did before it). Its layout, in the lot's frame (u along the road, v back from its front), as <see cref="Buildings"/> draws
+		/// it and the spawn, the garage and meshcheck read it: a strip off the road; the canopy over six pump islands, each island running
+		/// back from the road with a pump either end, the garage's circle beside the outermost on the left; the forecourt; a row of ten bays,
+		/// an aisle and a second row of ten, every bay nosed in towards the store; a walk along the store's front; the store; a strip behind.
+		/// Drives 25 wide down either side of the bays join the forecourt to the aisle.
+		/// </summary>
+		internal static Lot Shoopz;
+
+		/// <summary>Where Shoopz went, or why it is missing, for the log and the preview.</summary>
+		internal static string ShoopzReport = "";
+
+		internal const double ShoopzW = 140.0, ShoopzD = 184.0;
+		internal const double ShoopzCanopyV = 30.0, ShoopzCanopyW = 124.0, ShoopzCanopyD = 30.0;
+		/// <summary>The pump islands: their middles along the road, their size (across, back from the road) and the curb's height.</summary>
+		internal static readonly double[] ShoopzIslands = { -45.0, -27.0, -9.0, 9.0, 27.0, 45.0 };
+		internal const double ShoopzIslandW = 2.4, ShoopzIslandD = 10.0;
+		/// <summary>The garage's circle: beside the outermost island on the left, a car in it facing the road.</summary>
+		internal const double ShoopzGarageU = -58.0;
+		/// <summary>Where each row of bays starts back from the front (the bays run to v + <see cref="ShoopzBayLength"/>, noses there).</summary>
+		internal const double ShoopzRowA = 66.0, ShoopzRowB = 104.0, ShoopzBayWidth = 9.0, ShoopzBayLength = 16.0;
+		internal const int ShoopzPerRow = 10;
+		internal const double ShoopzStoreW = 100.0, ShoopzStoreV = 126.0, ShoopzStoreD = 50.0;
+
+		/// <summary>Every player's start: a bay each (the room's 20), the player's own first.</summary>
+		internal const int SpawnBays = 2 * ShoopzPerRow;
+
+		/// <summary>
+		/// Bay <paramref name="n"/> (wrapping past <see cref="SpawnBays"/>) in the lot's frame, its middle: the row by the store first, then
+		/// the other, each from the middle outwards, so a few players start side by side by the door.
+		/// </summary>
+		internal static void SpawnBayLocal(int n, out double u, out double v)
+		{
+			int m = ((n % SpawnBays) + SpawnBays) % SpawnBays;
+			int row = m / ShoopzPerRow, k = m % ShoopzPerRow;
+			// Middle outwards: 4, 5, 3, 6, 2, 7, 1, 8, 0, 9.
+			int column = ShoopzPerRow / 2 - 1 + (k % 2 == 0 ? -(k / 2) : k / 2 + 1);
+			u = -ShoopzPerRow * ShoopzBayWidth * 0.5 + ShoopzBayWidth * (column + 0.5);
+			v = (row == 0 ? ShoopzRowB : ShoopzRowA) + ShoopzBayLength * 0.5;
+		}
+
+		/// <summary>World x, z of spawn bay <paramref name="n"/>'s middle (see <see cref="SpawnBayLocal"/>).</summary>
+		internal static void SpawnBay(int n, out double x, out double z)
+		{
+			SpawnBayLocal(n, out double u, out double v);
+			World(Shoopz, u, v, out x, out z);
+		}
+
+		/// <summary>
+		/// Lays out Shoopz beside the main town's road in (<see cref="Network.SpawnOnLink"/> put the spawn on it, in its right-hand lane):
+		/// the spot nearest the spawn along that road where it fits, the west side first; and moves the spawn into its first bay, facing
+		/// the store, and the world's lift with it (that bay's surface at 0.5 in the scene). It follows its road's grade along it as any lot
+		/// does, so its bays are not all at one height: the players' cars are put at each bay's own (<see cref="MultiplayerLink"/>).
+		/// </summary>
+		private static Lot PlaceShoopz(List<Lot> found)
+		{
+			// The road the spawn is on: the main road nearest it (none if the spawn stayed on the trunk).
+			int r = -1;
+			double s0 = 0.0, best = 12.0;
+			for (int k = 0; k < Network.Roads.Count; k++)
+			{
+				Network.Road road = Network.Roads[k];
+				if (road.Kind != RoadKind.Primary)
+				{
+					continue;
+				}
+				double s = Along(road, Network.SpawnX, Network.SpawnZ, out double off);
+				if (off < best)
+				{
+					best = off;
+					r = k;
+					s0 = s;
+				}
+			}
+			if (r < 0)
+			{
+				ShoopzReport = "no main road at the spawn; the players start on the road";
+				return null;
+			}
+			Network.Road at = Network.Roads[r];
+			for (int step = 0; step <= 160; step++)
+			{
+				double s = s0 + (step % 2 == 0 ? 1.0 : -1.0) * ((step + 1) / 2) * 10.0;
+				if (s < 0.0 || s > at.S[at.Count - 1])
+				{
+					continue;
+				}
+				Network.Locate(at, s, out int i, out double t);
+				double px = at.X[i] + (at.X[i + 1] - at.X[i]) * t, pz = at.Z[i] + (at.Z[i + 1] - at.Z[i]) * t;
+				double py = at.Y[i] + (at.Y[i + 1] - at.Y[i]) * t;
+				double len = Math.Max(1e-6, at.S[i + 1] - at.S[i]);
+				double dx = (at.X[i + 1] - at.X[i]) / len, dz = (at.Z[i + 1] - at.Z[i]) / len;
+				// The side whose way back from the road runs west first: away from the road is (-dz, dx) times the side.
+				int first = dz >= 0.0 ? 1 : -1;
+				for (int pass = 0; pass < 2; pass++)
+				{
+					int side = pass == 0 ? first : -first;
+					Lot lot = Fit(LotKind.Shoopz, r, at, s, side, px, pz, py, dx * side, dz * side, Hash(r, 9000, side), found);
+					if (lot == null)
+					{
+						continue;
+					}
+					lot.Place = Names.Shoopz;
+					found.Add(lot);
+					Shoopz = lot;
+					SpawnBayLocal(0, out double u0, out double _);
+					SpawnBay(0, out double sx, out double sz);
+					Network.SpawnX = sx;
+					Network.SpawnZ = sz;
+					Network.SpawnDirX = -lot.Dz;
+					Network.SpawnDirZ = lot.Dx;
+					Network.SpawnY = Surface(lot, u0);
+					Network.Lift = 0.5 - Network.SpawnY;
+					ShoopzReport = "at (" + lot.X.ToString("0") + ", " + lot.Z.ToString("0") + "), " + (s - s0).ToString("0") + " along " + at.Name + " from the spawn, " + (lot.Dz > 0.0 ? "west" : "east") + " side, grade " + (lot.Grade * 100.0).ToString("0.0") + "%";
+					return lot;
+				}
+			}
+			ShoopzReport = "no room beside the spawn's road; the players start on the road";
+			return null;
 		}
 
 		// ---- car parks ---------------------------------------------------------------------------------------------------------
@@ -588,8 +722,8 @@ namespace HalfGripOpenWorld
 				most = Math.Max(most, line[k]);
 				least = Math.Min(least, line[k]);
 			}
-			// A gentle bend only: the strip in front is at most 6 deep.
-			if (most - least > 6.0)
+			// A gentle bend only: the strip in front is at most 6 deep (Shoopz's 14: its frontage is long, and the road by the spawn wanders).
+			if (most - least > (kind == LotKind.Shoopz ? 14.0 : 6.0))
 			{
 				return null;
 			}

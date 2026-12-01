@@ -135,6 +135,7 @@ namespace HalfGripOpenWorld
 				return;
 			}
 			tried = true;
+			HookGrid(ctx);
 			try
 			{
 				Type writer = AccessTools.TypeByName("Multiplayer.W");
@@ -185,6 +186,64 @@ namespace HalfGripOpenWorld
 			{
 				Mod.Log.LogWarning("Could not hook the Multiplayer mod: " + e.Message);
 			}
+		}
+
+		/// <summary>
+		/// Where the Multiplayer mod puts the players at the race's start (its <c>RaceSync</c>): the scene's slots, which
+		/// <see cref="WorldScene"/> puts in Shoopz's bays, for the first six; past them it makes spots of its own back along the racing line
+		/// (the Open World's is an unseen loop round the spawn, over the fields), so <c>ExtraSpot</c> gives bay 7 onwards instead; and it
+		/// puts every car at height 1, which is the ground only on a road at 0.5, so <c>GridPoint</c> gives each slot's own height (the bays
+		/// follow their road's grade). Only while the world is loaded; another version without them keeps its own rules (a warning).
+		/// </summary>
+		private static void HookGrid(ModContext ctx)
+		{
+			try
+			{
+				Type race = AccessTools.TypeByName("Multiplayer.RaceSync");
+				if (race == null)
+				{
+					return;
+				}
+				MethodInfo extra = AccessTools.Method(race, "ExtraSpot", new[] { typeof(TrackManager), typeof(Transform), typeof(int), typeof(Quaternion) });
+				MethodInfo point = AccessTools.Method(race, "GridPoint", new[] { typeof(Transform), typeof(float) });
+				if (extra == null || point == null || extra.ReturnType != typeof(Transform) || point.ReturnType != typeof(Vector3))
+				{
+					Mod.Log.LogWarning("The Multiplayer mod's grid (RaceSync.ExtraSpot, GridPoint) has changed: players past the sixth may start off Shoopz's bays, and cars may start at the wrong height.");
+					return;
+				}
+				ctx.Harmony.Patch(extra, prefix: new HarmonyMethod(typeof(MultiplayerLink), nameof(ExtraSpot)));
+				ctx.Harmony.Patch(point, prefix: new HarmonyMethod(typeof(MultiplayerLink), nameof(GridPoint)));
+				Mod.Log.LogInfo("Multiplayer mod's grid: every player starts in a bay at Shoopz.");
+			}
+			catch (Exception e)
+			{
+				Mod.Log.LogWarning("Could not hook the Multiplayer mod's grid: " + e.Message);
+			}
+		}
+
+		/// <summary>Extra grid spot <paramref name="k"/> (0 is the first past the scene's six): slot k + 6, a bay at Shoopz, facing the store.</summary>
+		private static bool ExtraSpot(int k, ref Transform __result)
+		{
+			if (!WorldScene.Loaded)
+			{
+				return true;
+			}
+			GameObject spot = new GameObject("OpenWorldGridSpot" + (k + 6));
+			Vector3 forward = new Vector3((float)Network.SpawnDirX, 0f, (float)Network.SpawnDirZ);
+			spot.transform.SetPositionAndRotation(WorldScene.SlotPoint(k + 6) + Vector3.up * 0.5f, Quaternion.LookRotation(forward, Vector3.up));
+			__result = spot.transform;
+			return false;
+		}
+
+		/// <summary>Where a car on a grid slot goes: the slot itself (half a unit over its bay's surface), not height 1.</summary>
+		private static bool GridPoint(Transform slot, ref Vector3 __result)
+		{
+			if (!WorldScene.Loaded || slot == null)
+			{
+				return true;
+			}
+			__result = slot.position;
+			return false;
 		}
 
 		private static void WriterMade(object __instance, object[] __args)

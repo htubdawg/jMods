@@ -121,7 +121,7 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>Whether junction <paramref name="node"/>'s main line is the trunk, with arrows for its bays (protected only).</summary>
-		private static bool TrunkArrows(int node)
+		internal static bool TrunkArrows(int node)
 		{
 			if (!Has(node))
 			{

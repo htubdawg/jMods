@@ -237,7 +237,7 @@ namespace HalfGripOpenWorld
 			}
 			// Where the body is, back as well as on (put down where it was drawn, a moment behind its agent; pushed back), but never back
 			// into the car behind it in the micro's order: that car would then count it as behind and drive into it.
-			double floor = Math.Max(a.X - MostRead, Behind(i, a) + Traffic.CarLength + 0.5 * Driver.Gap0);
+			double floor = Math.Max(a.X - MostRead, Behind(i, a) + M.LengthOf(i) + 0.5 * Driver.Gap0);
 			x = Math.Max(Math.Min(x, a.X + MostRead), Math.Min(floor, a.X));
 			if (a.Conn < 0 && !v.Ends && !a.Go)
 			{

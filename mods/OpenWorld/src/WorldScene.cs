@@ -121,6 +121,7 @@ namespace HalfGripOpenWorld
 			Network.Ensure();
 			Mod.Log.LogInfo("World layout: " + Rivers.All.Count + " rivers, " + Rivers.LakeCount + " lakes, " + Places.All.Count + " towns, villages and farms, " + Network.Roads.Count + " roads (" + Network.LinkCount + " back road links), " + Network.BuildMs.ToString("0") + " ms");
 			Mod.Log.LogInfo("Courses: " + Circuit.Report + "; " + Rally.Report + "; " + HillClimb.Report);
+			Mod.Log.LogInfo("Shoopz (the start): " + Town.ShoopzReport + ", " + Town.SpawnBays + " bays");
 			Mod.Log.LogInfo("Road signs: " + Signs.NameSigns + " place-name signs, " + Signs.Fingerposts + " fingerposts with " + Signs.Fingers + " fingers, green boards for the lights at " + Signs.Overheads.Count + " junctions, lettering " + Signs.AtlasW + " x " + Signs.AtlasH + "; " + Signs.Report);
 
 			// The scene's 0,0 is put at the spawn, so the start is as precise as anywhere else.
@@ -166,9 +167,13 @@ namespace HalfGripOpenWorld
 			// The deer, drawn from the race's seed as the sky is (placed on a worker; seen once they are).
 			root.AddComponent<Deer>().Setup(tm, lit);
 			// The traffic, from the race's seed too (its plans made on a worker; simulated and drawn once they are).
-			root.AddComponent<TrafficCars>().Setup(tm);
+			root.AddComponent<TrafficCars>().Setup(tm, lit, assets);
 			// The traffic lights, each on its fixed-time plan from the race clock (laid out on a worker; built once they are).
 			root.AddComponent<SignalHeads>().Setup(tm, lit, assets);
+			// The highway's guard rail, laid out once the lights are (it keeps clear of their poles); breakable.
+			root.AddComponent<GuardRailView>().Setup(tm, lit, assets);
+			// The tractor trailer, for now only parked in front of the car on a debug key to be looked at.
+			root.AddComponent<TruckShow>().Setup(tm, lit, assets);
 
 			PlaceGrid(tm, env, out Vector3 forward);
 			assets.Add(Tunnels(lit, roads[RoadMesh.Concrete]));
@@ -319,8 +324,17 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
-		/// The grid on the main town's road in, just outside the town and facing its middle (<see cref="Network.SpawnOnLink"/>): the
-		/// player in the right-hand lane, the other slots in pairs behind (the Multiplayer mod puts the other players on these).
+		/// The game's start lights (Tokyo's semaphore), kept for the events' starts (<see cref="EventRace"/> hangs them over a course's start
+		/// line and shows them only while its race needs them); hidden at the spawn, where nothing starts. Hidden before any Start, so the
+		/// game's own countdown at the scene's start finds no lights and lets the car go at once.
+		/// </summary>
+		internal static GameObject StartLights;
+
+		/// <summary>
+		/// The spawn: the scene's start slots each in a bay at Shoopz (<see cref="Town.SpawnBay"/>), facing the store, the player's in the
+		/// first (or, without Shoopz, on the main town's road in in pairs, as before); their grid marks hidden. The Multiplayer mod puts the
+		/// other players on these slots (and on <see cref="GridSlot"/>'s beyond them, <see cref="MultiplayerLink"/>), each at its slot's
+		/// height. The start lights are put away (<see cref="StartLights"/>).
 		/// </summary>
 		private static void PlaceGrid(TrackManager tm, GameObject env, out Vector3 forward)
 		{
@@ -334,11 +348,9 @@ namespace HalfGripOpenWorld
 			float lift = playerSlot != null ? car.transform.position.y - playerSlot.position.y : 0.5f;
 			forward = new Vector3((float)Network.SpawnDirX, 0f, (float)Network.SpawnDirZ);
 			Quaternion heading = Quaternion.LookRotation(forward, Vector3.up);
-			// A slot's grid marking is drawn along the slot's +x (the game's grids face east), a little over the road: the slot is turned
-			// so +x runs along the road, and raised clear of the road's own surface.
+			// The slots face the way the cars do (the game's grids face east along a slot's +x: turned so +x runs that way).
 			Quaternion slotTurn = heading * Quaternion.Euler(0f, -90f, 0f);
-			Vector3 raise = Vector3.up * 0.25f;
-			Vector3 spawn = OnRoad(Network.SpawnX, Network.SpawnZ);
+			Vector3 spawn = SlotPoint(0);
 
 			if (container != null)
 			{
@@ -346,13 +358,13 @@ namespace HalfGripOpenWorld
 				foreach (Transform slot in container.Cast<Transform>().ToList())
 				{
 					slot.rotation = slotTurn;
-					if (slot.name == "PlayerPosition")
+					// No grid marks: the cars start in parking bays.
+					foreach (SpriteRenderer mark in slot.GetComponentsInChildren<SpriteRenderer>(true))
 					{
-						slot.position = spawn + raise;
-						continue;
+						mark.enabled = false;
 					}
-					GridSlot(++n, out double wx, out double wz);
-					slot.position = OnRoad(wx, wz) + raise;
+					// Half a unit over the surface, where the Multiplayer mod's own rule (height 1 on a road at 0.5) would put a car.
+					slot.position = SlotPoint(slot.name == "PlayerPosition" ? 0 : ++n) + Vector3.up * 0.5f;
 				}
 			}
 
@@ -379,26 +391,47 @@ namespace HalfGripOpenWorld
 			}
 			Physics.SyncTransforms();
 
+			StartLights = null;
 			Transform semaphore = env.transform.Find("RaceStarterSemaphore");
 			if (semaphore != null)
 			{
-				// The start lights hang over the road ahead, as high above it as Tokyo's hang above its own.
+				// Where the events find them: over the road by the spawn, as high above it as Tokyo's hang above its own; put away.
 				Vector3 at = spawn + forward * 30f;
 				semaphore.position = new Vector3(at.x, spawn.y + semaphore.position.y, at.z);
+				StartLights = semaphore.gameObject;
+				StartLights.SetActive(false);
 			}
 		}
 
 		/// <summary>
-		/// World (x, z) of grid slot <paramref name="n"/>: 0 is the spawn (the player's slot), then pairs behind it, in the spawn's lane
-		/// and the other lane beside it, 18 apart. Any number of slots: the respawn after a wreck uses more than the scene has.
+		/// World (x, z) of grid slot <paramref name="n"/>: 0 is the spawn (the player's slot). At Shoopz, bay n (any number: past the 20 bays
+		/// they come round again, and a respawn finds the first free one); without it, pairs behind the spawn on the road, in the spawn's
+		/// lane and the other lane beside it, 18 apart.
 		/// </summary>
 		internal static void GridSlot(int n, out double x, out double z)
 		{
+			if (Town.Shoopz != null)
+			{
+				Town.SpawnBay(n, out x, out z);
+				return;
+			}
 			double back = n == 0 ? 0.0 : 18.0 * ((n - 1) / 2 + 1);
 			double side = n == 0 || (n - 1) % 2 == 0 ? 0.0 : Network.SpawnPair;
 			// The road's right is (dir z, -dir x).
 			x = Network.SpawnX - Network.SpawnDirX * back + Network.SpawnDirZ * side;
 			z = Network.SpawnZ - Network.SpawnDirZ * back - Network.SpawnDirX * side;
+		}
+
+		/// <summary>The scene point on the surface at grid slot <paramref name="n"/> (a bay's at Shoopz, the road's without it).</summary>
+		internal static Vector3 SlotPoint(int n)
+		{
+			GridSlot(n, out double x, out double z);
+			if (Town.Shoopz != null)
+			{
+				Town.SpawnBayLocal(n, out double u, out double _);
+				return Origin.Local(x, (float)(Town.Surface(Town.Shoopz, u) + Network.Lift), z);
+			}
+			return OnRoad(x, z);
 		}
 
 		/// <summary>The scene point on the road surface (or the ground) at world (x, z).</summary>
@@ -418,7 +451,7 @@ namespace HalfGripOpenWorld
 				UnityEngine.Object.Destroy(child.gameObject);
 			}
 			Vector3 right = Vector3.Cross(Vector3.up, forward);
-			Vector3 spawn = OnRoad(Network.SpawnX, Network.SpawnZ);
+			Vector3 spawn = SlotPoint(0);
 			Vector3 centre = spawn + right * LoopRadius;
 			const int points = 16;
 			for (int i = 0; i < points; i++)

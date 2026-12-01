@@ -404,6 +404,21 @@ namespace HalfGripOpenWorld
 			T = m.Now;
 		}
 
+		// ---- each car's length -------------------------------------------------------------------------------------------------
+
+		/// <summary>Car <paramref name="car"/>'s length nose to tail (a tractor trailer's is about five cars'): where its tail is behind its front.</summary>
+		private double Len(int car)
+		{
+			return M.LengthOf(car);
+		}
+
+		/// <summary>Whether car <paramref name="j"/>, its front at <paramref name="xj"/>, and car <paramref name="i"/> at <paramref name="xi"/> on one
+		/// lane overlap along it, a standing gap between them counted: one alongside where the other would be.</summary>
+		private bool Overlap(int j, double xj, int i, double xi)
+		{
+			return xj > xi - Len(i) - Driver.Gap0 && xi > xj - Len(j) - Driver.Gap0;
+		}
+
 		// ---- the meso asks -----------------------------------------------------------------------------------------------------
 
 		/// <summary>
@@ -419,7 +434,7 @@ namespace HalfGripOpenWorld
 			if (Tail(phys, out int j))
 			{
 				Agent t = Agents[j];
-				double rear = t.X - Traffic.CarLength;
+				double rear = t.X - Len(j);
 				if (rear - entry < Driver.Gap0 + speed * 1.0)
 				{
 					return false;
@@ -435,7 +450,7 @@ namespace HalfGripOpenWorld
 				}
 				// Another car on its way in from the meso: where it will be when this one comes onto the lane.
 				double xp = p.From + (mine - p.Entered) * Meso.PassSpeed(Lanes.Connectors[p.Conn]);
-				if (xp - Traffic.CarLength - entry < Driver.Gap0 + speed * 1.0)
+				if (xp - Len(i) - entry < Driver.Gap0 + speed * 1.0)
 				{
 					return false;
 				}
@@ -547,7 +562,7 @@ namespace HalfGripOpenWorld
 				}
 				if (x >= along)
 				{
-					if (x - Traffic.CarLength - along < Driver.Gap0 + 2.0)
+					if (x - Len(i) - along < Driver.Gap0 + 2.0)
 					{
 						return false;
 					}
@@ -740,15 +755,18 @@ namespace HalfGripOpenWorld
 			{
 				return;
 			}
-			if (a.X < Meso.StartOf(m) || a.X - Traffic.CarLength > Meso.Reach(m))
+			double len = Len(i);
+			if (a.X < Meso.StartOf(m) || a.X - len > Meso.Reach(m))
 			{
 				return;
 			}
 			int cw = Meso.CarriagewayOf(a.Lane);
 			Lanes.Lane l = Lanes.All[a.Lane], o = Lanes.All[m];
-			for (int k = 0; k < 3; k++)
+			// Along its body half a car apart (a tractor trailer's length too).
+			int samples = (int)Math.Ceiling(len / (Traffic.CarLength * 0.5)) + 1;
+			for (int k = 0; k < samples; k++)
 			{
-				double s = Meso.RoadS(cw, a.X - Traffic.CarLength * 0.5 * k);
+				double s = Meso.RoadS(cw, a.X - Math.Min(len, Traffic.CarLength * 0.5 * k));
 				if (Math.Abs(Lanes.Offset(l, s) - Lanes.Offset(o, s)) < 2.0 * Conflicts.HalfWidth + 1.5)
 				{
 					if (onLane[m].Count == 0)
@@ -1079,7 +1097,7 @@ namespace HalfGripOpenWorld
 				BodiesAhead(lane, -1, a.X, 0.0, Consider);
 				if (Ahead(onLane[lane], i, a.X, out int j))
 				{
-					Consider(Agents[j].X - Traffic.CarLength - a.X, Agents[j].V, j);
+					Consider(Agents[j].X - Len(j) - a.X, Agents[j].V, j);
 					gap = g0;
 					vLead = v0;
 					who = w0;
@@ -1102,7 +1120,7 @@ namespace HalfGripOpenWorld
 				c = a.Conn;
 				if (Ahead(onConn[c], i, a.X, out int j))
 				{
-					Consider(Agents[j].X - Traffic.CarLength - a.X, Agents[j].V, j);
+					Consider(Agents[j].X - Len(j) - a.X, Agents[j].V, j);
 				}
 				BodiesAhead(-1, c, a.X, 0.0, Consider);
 				base0 = -a.X;
@@ -1120,7 +1138,7 @@ namespace HalfGripOpenWorld
 				if (!onIt && onConn[c].Count > 0)
 				{
 					int f = onConn[c][0];
-					Consider(base0 + Agents[f].X - Traffic.CarLength, Agents[f].V, f);
+					Consider(base0 + Agents[f].X - Len(f), Agents[f].V, f);
 				}
 				if (g0 < double.MaxValue)
 				{
@@ -1149,7 +1167,7 @@ namespace HalfGripOpenWorld
 				if (onLane[to].Count > 0)
 				{
 					int f = onLane[to][0];
-					Consider(base0 + Agents[f].X - entry - Traffic.CarLength, Agents[f].V, f);
+					Consider(base0 + Agents[f].X - entry - Len(f), Agents[f].V, f);
 					break;
 				}
 				base0 += Meso.Reach(to) - entry;
@@ -1185,7 +1203,7 @@ namespace HalfGripOpenWorld
 					// A car in its box goes ahead of one still on its lane; two in their boxes (or committed to them), the one there first.
 					if (k != self && (!meIn || (left < toEnd && (theirs < mine || (theirs == mine && k < self)))))
 					{
-						consider(toEnd - left - Traffic.CarLength, Agents[k].V, k);
+						consider(toEnd - left - Len(k), Agents[k].V, k);
 					}
 				}
 			}
@@ -1226,9 +1244,9 @@ namespace HalfGripOpenWorld
 				foreach (int k in onConn[o])
 				{
 					double dk = Agents[k].X;
-					if (k != self && dk > d && dk <= end)
+					if (k != self && dk > d && dk <= end + M.Extra(k))
 					{
-						consider(dk - Traffic.CarLength - d, Agents[k].V, k);
+						consider(dk - Len(k) - d, Agents[k].V, k);
 					}
 				}
 			}
@@ -1268,9 +1286,10 @@ namespace HalfGripOpenWorld
 					continue;
 				}
 				Lanes.Connector cn = Lanes.Connectors[c];
-				for (double d = from; ; d += 4.0)
+				// (From a tractor trailer's tail.)
+				for (double d = from - M.Extra(i); ; d += 4.0)
 				{
-					OnConnector(cn, Math.Min(d, cn.Length), out double x, out double z, out double _, out double _);
+					OnConnector(cn, Math.Max(0.0, Math.Min(d, cn.Length)), out double x, out double z, out double _, out double _);
 					if ((x - px) * (x - px) + (z - pz) * (z - pz) < Near * Near)
 					{
 						return false;
@@ -1329,7 +1348,7 @@ namespace HalfGripOpenWorld
 				Agent b = Agents[k];
 				if (k != self && b != null && b.Conn < 0 && b.Lane == phys && b.X > along)
 				{
-					ahead = Math.Min(ahead, b.X + Driver.Stopping(b.V, Driver.Brake));
+					ahead = Math.Min(ahead, b.X - M.Extra(k) + Driver.Stopping(b.V, Driver.Brake));
 				}
 			}
 			return ahead - Traffic.CarLength - entry >= Driver.Gap0 + Lanes.Axle + (coming + 1) * Meso.Jam;
@@ -1372,9 +1391,11 @@ namespace HalfGripOpenWorld
 				{
 					continue;
 				}
-				if (al < along)
+				// By its tail: a tractor trailer's front as a car's would be with the same tail.
+				double rear = al - M.Extra(i);
+				if (rear < along)
 				{
-					along = al;
+					along = rear;
 					double free = Meso.FreeAlong(mv, M.Now, out double fs);
 					v = al < free - 0.01 ? 0.0 : fs;
 					any = true;
@@ -1447,7 +1468,7 @@ namespace HalfGripOpenWorld
 			if (a.ChangeFrom >= 0 && a.ChangeLeft > 0.0 && Ahead(onLane[a.ChangeFrom], i, a.X, out int was))
 			{
 				// Still partly in the lane it is leaving: the car ahead there too.
-				Take(Driver.Follow(a.V, l.Limit, Agents[was].X - Traffic.CarLength - a.X, Agents[was].V), Why.Leader, was);
+				Take(Driver.Follow(a.V, l.Limit, Agents[was].X - Len(was) - a.X, Agents[was].V), Why.Leader, was);
 			}
 			if (v.Ends)
 			{
@@ -1482,7 +1503,7 @@ namespace HalfGripOpenWorld
 						Take(Driver.StopAt(a.V, l.Limit, dist), Why.Change, blocker);
 					}
 					Agent bk = blocker >= 0 ? Agents[blocker] : null;
-					if (bk != null && bk.X > a.X - Traffic.CarLength - Driver.Gap0 && a.V > Rolling && dist < 2.0 * Meso.ChangeRoom(l))
+					if (bk != null && bk.X > a.X - Len(i) - Driver.Gap0 && a.V > Rolling && dist < 2.0 * Meso.ChangeRoom(l))
 					{
 						// A car alongside or just ahead in the lane it wants, at much its speed (it could run beside it to the end): it
 						// eases off to drop in behind, as a driver does.
@@ -1777,27 +1798,36 @@ namespace HalfGripOpenWorld
 			{
 				foreach (int k in onConn[o])
 				{
-					going += k != i ? 1 : 0;
+					going += k != i ? M.Slots(k) : 0;
 				}
 			}
 			// Its front at the connector's end has its middle at the lane's start: half a car on, it is clear of the box.
-			double need = Driver.Gap0 + Lanes.Axle + (going + extra) * Meso.Jam;
+			// (A tractor trailer's tail its extra length further back.)
+			double need = Driver.Gap0 + Lanes.Axle + M.Extra(i) + (going + extra) * Meso.Jam;
 			if (!BodiesLeaveRoom(c, to, entry, need, Gone))
 			{
 				return false;
 			}
+			// An empty lane out still has to hold the cars going onto it, the first up to its stop line (where it may have to stop): a
+			// lane between two junctions close together holds only a car or two, and the next in would stand in the box. (One too short to
+			// stand on at all is one junction with the next: Through looks past it.)
+			// (A tractor trailer onto a lane shorter than it: if a car would have room, it goes, its tail left in the box behind as a real
+			// one's is: the cars there see it in their areas.)
+			double space = Meso.Reach(to) - Lanes.All[to].Hold - entry;
+			bool roomEmpty = OneBox(c) || space >= need - Driver.Gap0 || (M.Extra(i) > 0.0 && space < need - Driver.Gap0 && space >= need - M.Extra(i) - Driver.Gap0);
 			if (LaneMicro[to])
 			{
 				if (onLane[to].Count == 0)
 				{
-					return true;
+					return roomEmpty;
 				}
 				int k = onLane[to][0];
 				Agent t = Agents[k];
 				who = k;
-				return t.X + Gone(t.V, t.X) - Traffic.CarLength - entry >= need;
+				return t.X + Gone(t.V, t.X) - Len(k) - entry >= need;
 			}
-			if (M.Queues[to].Cars.Count >= M.Queues[to].Storage + (M.Queues[to].Cars.Contains(i) ? 1 : 0))
+			int used = M.Used(to) - (M.Queues[to].Cars.Contains(i) ? M.Slots(i) : 0);
+			if (used > 0 && used + M.Slots(i) > M.Queues[to].Storage)
 			{
 				return false;
 			}
@@ -1805,7 +1835,7 @@ namespace HalfGripOpenWorld
 			{
 				return along + Gone(vt, along) - Traffic.CarLength - entry >= need;
 			}
-			return true;
+			return roomEmpty;
 		}
 
 		/// <summary>
@@ -1829,6 +1859,8 @@ namespace HalfGripOpenWorld
 				int o = meA ? area.B : area.A;
 				double my0 = meA ? area.A0 : area.B0, my1 = meA ? area.A1 : area.B1;
 				double o0 = meA ? area.B0 : area.A0, o1 = meA ? area.B1 : area.A1;
+				// A tractor trailer is in an area until its tail is out: its extra length on.
+				my1 += M.Extra(i);
 				if (myD > my1)
 				{
 					continue;
@@ -1843,7 +1875,8 @@ namespace HalfGripOpenWorld
 				foreach ((int j, double dj, bool on, bool direct) in coming)
 				{
 					Agent b = Agents[j];
-					if (dj > o1)
+					double o1j = o1 + M.Extra(j);
+					if (dj > o1j)
 					{
 						continue;
 					}
@@ -1867,7 +1900,7 @@ namespace HalfGripOpenWorld
 					}
 					double tInJ = inside ? 0.0 : Driver.Soonest(o0 - dj, b.V, oc.Limit);
 					double vOutJ = Math.Min(b.V, oc.Limit);
-					double tOutJ = vOutJ >= 1.0 ? (o1 - dj) / vOutJ + 0.5 : Driver.Soonest(o1 - dj, b.V, oc.Limit) + 1.0;
+					double tOutJ = vOutJ >= 1.0 ? (o1j - dj) / vOutJ + 0.5 : Driver.Soonest(o1j - dj, b.V, oc.Limit) + 1.0;
 					double behind = Meso.Margin;
 					if (area.Kind == Conflicts.Merging)
 					{
@@ -2007,7 +2040,7 @@ namespace HalfGripOpenWorld
 			foreach (int k in onLane[oc.To])
 			{
 				Agent b = Agents[k];
-				if (k != self && b != null && b.Conn < 0 && b.Lane == oc.To && M.Cars[k].Conn == o && b.X - join < Traffic.CarLength + 1.0)
+				if (k != self && b != null && b.Conn < 0 && b.Lane == oc.To && M.Cars[k].Conn == o && b.X - join < Len(k) + 1.0)
 				{
 					coming.Add((k, oc.Length + b.X - join, true, true));
 				}
@@ -2139,7 +2172,7 @@ namespace HalfGripOpenWorld
 					continue;
 				}
 				Agent b = Agents[j];
-				if (Math.Abs(b.X - a.X) < Traffic.CarLength + Driver.Gap0)
+				if (Overlap(j, b.X, i, a.X))
 				{
 					blocker = j;
 					return false;
@@ -2163,7 +2196,7 @@ namespace HalfGripOpenWorld
 					// Coming onto it through the junction behind: where its front will be on the lane, at its speed.
 					Agent b = Agents[j];
 					double x = Meso.JoinAt(c) - (Lanes.Connectors[c].Length - b.X);
-					if (x > a.X - Traffic.CarLength - Driver.Gap0 || Driver.Follow(b.V, limit, a.X - Traffic.CarLength - x, a.V) < -Driver.SafeBrake)
+					if (x > a.X - Len(i) - Driver.Gap0 || Driver.Follow(b.V, limit, a.X - Len(i) - x, a.V) < -Driver.SafeBrake)
 					{
 						blocker = j;
 						return false;
@@ -2173,14 +2206,14 @@ namespace HalfGripOpenWorld
 			if (lead >= 0)
 			{
 				Agent b = Agents[lead];
-				accNew = Math.Min(accNew, Driver.Follow(a.V, limit, b.X - Traffic.CarLength - a.X, b.V));
+				accNew = Math.Min(accNew, Driver.Follow(a.V, limit, b.X - Len(lead) - a.X, b.V));
 				if (accNew < -Driver.SafeBrake)
 				{
 					blocker = lead;
 					return false;
 				}
 			}
-			if (!BodiesLetChange(to, a.X, a.V, limit, ref accNew))
+			if (!BodiesLetChange(to, a.X, a.V, limit, Len(i), ref accNew))
 			{
 				// A body in the lane it wants (the player's car, a wreck): alongside, or too near ahead to change in front of.
 				return false;
@@ -2188,7 +2221,7 @@ namespace HalfGripOpenWorld
 			if (follow >= 0)
 			{
 				Agent b = Agents[follow];
-				if (Driver.Follow(b.V, limit, a.X - Traffic.CarLength - b.X, a.V) < -Driver.SafeBrake)
+				if (Driver.Follow(b.V, limit, a.X - Len(i) - b.X, a.V) < -Driver.SafeBrake)
 				{
 					blocker = follow;
 					return false;
@@ -2230,13 +2263,18 @@ namespace HalfGripOpenWorld
 				double accCur = Driver.Free(a.V, l.Limit);
 				if (Ahead(onLane[lane], i, a.X, out int j))
 				{
-					accCur = Math.Min(accCur, Driver.Follow(a.V, l.Limit, Agents[j].X - Traffic.CarLength - a.X, Agents[j].V));
+					accCur = Math.Min(accCur, Driver.Follow(a.V, l.Limit, Agents[j].X - Len(j) - a.X, Agents[j].V));
 				}
 				if (!Safe(i, to, out int _, out double accNew))
 				{
 					continue;
 				}
 				double bias = side == 0 ? -Driver.KeepRight : Driver.KeepRight;
+				if (M.Day[i].Truck && side == 0)
+				{
+					// A tractor trailer passes only a much slower one: trucks keep right.
+					bias -= 2.0 * Driver.KeepRight;
+				}
 				if (accNew - accCur + bias > Driver.Threshold)
 				{
 					Change(i, a, lane, to);
@@ -2305,7 +2343,7 @@ namespace HalfGripOpenWorld
 						c = v.Path[0];
 					}
 					Crossed(a.Lane, a, v, c);
-					M.Crossed(a.Lane, v, c);
+					M.Crossed(a.Lane, v, c, a.V);
 					if (v.Through)
 					{
 						v.Path.Clear();
@@ -2637,10 +2675,10 @@ namespace HalfGripOpenWorld
 						double behind = a.X;
 						foreach (int j in onLane[phys])
 						{
-							if (j != i && Agents[j] != null && Math.Abs(Agents[j].X - a.X) < Traffic.CarLength + Driver.Gap0)
+							if (j != i && Agents[j] != null && Overlap(j, Agents[j].X, i, a.X))
 							{
 								alongside = true;
-								behind = Math.Min(behind, Agents[j].X - Meso.Jam);
+								behind = Math.Min(behind, Agents[j].X - Len(j) - Driver.Gap0);
 							}
 						}
 						if (alongside)
@@ -2651,7 +2689,7 @@ namespace HalfGripOpenWorld
 							bool room = behind >= Meso.StartOf(phys);
 							foreach (int j in onLane[phys])
 							{
-								room &= j == i || Agents[j] == null || Math.Abs(Agents[j].X - behind) >= Traffic.CarLength + Driver.Gap0;
+								room &= j == i || Agents[j] == null || !Overlap(j, Agents[j].X, i, behind);
 							}
 							if (!room)
 							{
@@ -2981,7 +3019,7 @@ namespace HalfGripOpenWorld
 			// Front first, each kept a standing gap behind the one before in its lane.
 			converting.Sort((p, q) => p.lane != q.lane ? p.lane.CompareTo(q.lane) : q.x != p.x ? q.x.CompareTo(p.x) : p.car.CompareTo(q.car));
 			int lastLane = -1;
-			double lastX = 0.0, lastV = 0.0;
+			double lastX = 0.0, lastV = 0.0, lastExtra = 0.0;
 			foreach ((int car, double x0, double sp0, int phys) in converting)
 			{
 				double x = Math.Min(x0, StopLine(phys)), sp = sp0;
@@ -2989,13 +3027,13 @@ namespace HalfGripOpenWorld
 				{
 					// A standing gap behind the car ahead and half a time gap at its speed: the meso spaces cars in time, not by their
 					// bodies, so two cars come onto one lane from two (out of the wrap's tunnels, a merge) can be side by side in its queue.
-					x = Math.Min(x, lastX - Meso.Jam - Math.Min(sp, lastV + 10.0) * Driver.TimeGap * 0.5);
+					x = Math.Min(x, lastX - lastExtra - Meso.Jam - Math.Min(sp, lastV + 10.0) * Driver.TimeGap * 0.5);
 					if (x < Meso.StartOf(phys))
 					{
-						x = Math.Min(Meso.StartOf(phys), lastX - Meso.Jam);
+						x = Math.Min(Meso.StartOf(phys), lastX - lastExtra - Meso.Jam);
 					}
 					// No faster than it can stop behind the car ahead (the meso has cars moving at the lane's speed up to its queue).
-					double room = Math.Max(0.0, lastX - Traffic.CarLength - x - Driver.Gap0);
+					double room = Math.Max(0.0, lastX - lastExtra - Traffic.CarLength - x - Driver.Gap0);
 					sp = Math.Min(sp, Math.Sqrt(lastV * lastV + 2.0 * Driver.Brake * room));
 				}
 				int next = NextConn(car, phys);
@@ -3007,6 +3045,7 @@ namespace HalfGripOpenWorld
 				lastLane = phys;
 				lastX = x;
 				lastV = sp;
+				lastExtra = M.Extra(car);
 				Meso.Vehicle v = M.Cars[car];
 				M.Queues[v.Lane].Cars.Remove(car);
 				M.Queues[phys].Cars.Add(car);
@@ -3036,7 +3075,7 @@ namespace HalfGripOpenWorld
 					}
 				}
 				int prevLane = -1;
-				double prevX = 0.0, prevV = 0.0;
+				double prevX = 0.0, prevV = 0.0, prevExtra = 0.0;
 				foreach ((int car, double _, double _, int phys) in converting)
 				{
 					Agent a = Agents[car];
@@ -3050,11 +3089,11 @@ namespace HalfGripOpenWorld
 						}
 						a.V = Math.Min(a.V, Math.Sqrt(vl * vl + 2.0 * Driver.Brake * Math.Max(0.0, gap - Driver.Gap0)));
 					}
-					if (a != null && a.Conn < 0 && a.Lane == prevLane && a.X > prevX - Meso.Jam)
+					if (a != null && a.Conn < 0 && a.Lane == prevLane && a.X > prevX - prevExtra - Meso.Jam)
 					{
 						// Still behind the one before it in the queue (pulled back behind a car ahead of both, it would be measured against
 						// that car too, the lanes' order not yet sorted again, and land on it).
-						a.X = Math.Max(Meso.StartOf(a.Lane), prevX - Meso.Jam);
+						a.X = Math.Max(Meso.StartOf(a.Lane), prevX - prevExtra - Meso.Jam);
 						a.V = Math.Min(a.V, prevV);
 					}
 					if (a != null && a.Conn < 0)
@@ -3062,6 +3101,7 @@ namespace HalfGripOpenWorld
 						prevLane = a.Lane;
 						prevX = a.X;
 						prevV = a.V;
+						prevExtra = M.Extra(car);
 					}
 				}
 				Index();
@@ -3136,6 +3176,55 @@ namespace HalfGripOpenWorld
 				double f = a.OffLeft / Settle;
 				x += a.OffX * f;
 				z += a.OffZ * f;
+			}
+		}
+
+		/// <summary>
+		/// The point of micro car <paramref name="i"/>'s line <paramref name="back"/> behind its front and the way it runs there: back along its
+		/// lane, through the connector it came by and onto the lane before (as far as its tail, for a tractor trailer). Where its body is
+		/// along its way: trafficsim's overlap checks, and where a drawn trailer starts off. Not across the wrap's jump (held at its join).
+		/// </summary>
+		internal void Trail(int i, double back, out double x, out double z, out double hx, out double hz)
+		{
+			Agent a = Agents[i];
+			// Kept as "a car's front at X, the point off behind its middle": on a lane X is along its carriageway, on a connector past its stop line.
+			double off = back - Lanes.Axle, X = a.X;
+			int conn = a.Conn, lane = a.Lane, last = a.Conn >= 0 ? -1 : M.Cars[i].Conn;
+			for (int hop = 0; ; hop++)
+			{
+				if (conn >= 0)
+				{
+					Lanes.Connector cn = Lanes.Connectors[conn];
+					if (X - off >= 0.0 || hop >= 3)
+					{
+						OnConnector(cn, X - off, out x, out z, out hx, out hz);
+						return;
+					}
+					// Onto the lane before: its stop line is the connector's 0.
+					lane = cn.From;
+					X += Meso.Reach(lane);
+					conn = -1;
+					last = -1;
+					continue;
+				}
+				bool back0 = last >= 0 && Lanes.Connectors[last].To == lane && Lanes.Connectors[last].Turn != Lanes.Jump;
+				double join = back0 ? Meso.JoinAt(last) : double.MinValue;
+				if (X - off >= join || hop >= 3)
+				{
+					Agent v = hop == 0 ? a : new Agent { Lane = lane, ChangeFrom = -1 };
+					double start = Meso.StartOf(lane), along = Math.Max(X - off, start);
+					Agent at = new Agent { Lane = lane, X = along, ChangeFrom = v.ChangeFrom, ChangeLeft = v.ChangeLeft, ChangeSpan = v.ChangeSpan };
+					Line(at, out x, out z, out hx, out hz);
+					// Back past the lane's start with no connector known behind it (placed there): straight on back.
+					x -= hx * (along - (X - off));
+					z -= hz * (along - (X - off));
+					return;
+				}
+				// Back through the connector it came by: its end is the join.
+				conn = last;
+				X = Lanes.Connectors[conn].Length + (X - join);
+				lane = -1;
+				last = -1;
 			}
 		}
 

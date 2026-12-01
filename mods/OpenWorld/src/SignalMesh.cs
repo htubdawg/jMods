@@ -392,6 +392,160 @@ namespace HalfGripOpenWorld
 			}
 		}
 
+		/// <summary>The Signal Ahead diamond's texture's side and the RED panel's texture (pixels).</summary>
+		internal const int AheadFaceSize = 72, AheadBoxW = 44, AheadBoxH = 18;
+
+		/// <summary>
+		/// The SIGNAL AHEAD diamond's face (RGBA, rows from the bottom as Unity's): a yellow diamond with a black border inset from its
+		/// edge (the MUTCD's warning sign), SIGNAL over AHEAD in black, a little below the middle; outside the diamond the sign's
+		/// grey back (never drawn: the mesh is the diamond). The RED panel (its own quad) covers the top above SIGNAL.
+		/// </summary>
+		internal static byte[] AheadFace()
+		{
+			int n = AheadFaceSize;
+			byte[] px = new byte[n * n * 4];
+			double c = (n - 1) * 0.5;
+			for (int y = 0; y < n; y++)
+			{
+				for (int x = 0; x < n; x++)
+				{
+					double d = Math.Abs(x - c) + Math.Abs(y - c);
+					// Yellow to the edge, a black band a little in (the border), yellow inside it.
+					bool border = d > c - 4.5 && d <= c - 2.5;
+					byte r = border ? (byte)12 : (byte)236, g = border ? (byte)12 : (byte)184, b = border ? (byte)12 : (byte)16;
+					if (d > c + 0.5)
+					{
+						r = g = b = 150;
+					}
+					Lettering.Set(px, n, n, true, x, y, r, g, b);
+				}
+			}
+			// Lower than centred: the RED panel is set into the top of the diamond above them.
+			Legend(px, n, n, "SIGNAL", 31, 1, 1, 12, 12, 12);
+			Legend(px, n, n, "AHEAD", 42, 1, 1, 12, 12, 12);
+			return px;
+		}
+
+		/// <summary>Draws <paramref name="text"/> centred across an RGBA buffer (rows from the bottom), its top <paramref name="top"/> rows down, each font pixel <paramref name="sx"/> by <paramref name="sy"/>.</summary>
+		private static void Legend(byte[] px, int w, int h, string text, int top, int sx, int sy, byte r, byte g, byte b)
+		{
+			int tw = Lettering.Width(text), th = Lettering.Rows;
+			byte[] glyphs = new byte[tw * th * 4];
+			Lettering.Draw(glyphs, tw, th, false, 0, 0, text, 1, 255, 255, 255);
+			int left = (w - tw * sx) / 2;
+			for (int y = 0; y < th; y++)
+			{
+				for (int x = 0; x < tw; x++)
+				{
+					if (glyphs[(y * tw + x) * 4 + 3] == 0)
+					{
+						continue;
+					}
+					for (int a = 0; a < sy; a++)
+					{
+						for (int d = 0; d < sx; d++)
+						{
+							Lettering.Set(px, w, h, true, left + x * sx + d, top + y * sy + a, r, g, b);
+						}
+					}
+				}
+			}
+		}
+
+		/// <summary>The RED panel's face (RGBA, rows from the bottom): black, RED in red filling it (the owner, 2026-12-01: bigger letters), bright where <paramref name="lit"/>, a dull dark red where not (an LED legend off).</summary>
+		internal static byte[] AheadBox(bool lit)
+		{
+			int w = AheadBoxW, h = AheadBoxH;
+			byte[] px = new byte[w * h * 4];
+			for (int y = 0; y < h; y++)
+			{
+				for (int x = 0; x < w; x++)
+				{
+					Lettering.Set(px, w, h, true, x, y, 8, 8, 8);
+				}
+			}
+			Legend(px, w, h, "RED", (h - Lettering.Cap * 2) / 2, 2, 2, lit ? (byte)255 : (byte)46, lit ? (byte)10 : (byte)12, lit ? (byte)8 : (byte)12);
+			return px;
+		}
+
+		/// <summary>
+		/// One Signal Ahead sign (<see cref="SignalAhead.Warn"/>) in its frame (its foot at 0, the road <paramref name="road"/> over the
+		/// foot): the pole and footing, a mast arm over the lanes, the diamond hung in front of the arm (its face in <paramref name="face"/>,
+		/// its back and edges grey), the RED panel set into the diamond's top above the legend (its face in <paramref name="box"/>, a rim in <paramref name="b"/>),
+		/// a beacon either side at the arm (lenses in <paramref name="beacons"/>: the drivers' left, then right). Returns the pole's top.
+		/// </summary>
+		internal static float Ahead(SignalAhead.Warn w, float road, Builder b, Builder face, Builder box, Builder[] beacons)
+		{
+			Vector3 up = Vector3.up, arm = new Vector3((float)w.Ax, 0f, (float)w.Az), f = new Vector3((float)w.Fx, 0f, (float)w.Fz);
+			float half = (float)SignalAhead.Half, at = (float)w.SignAt;
+			// The diamond's middle at the arm, its bottom corner the clearance over the road.
+			float mid = road + (float)SignalAhead.Clearance + half;
+			float top = mid + 1.2f;
+			b.Tube(new Vector3(0f, -0.8f, 0f), new Vector3(0f, 0.35f, 0f), 0.9f, 0.9f, Colour(Concrete));
+			b.Box(new Vector3(0f, 0.45f, 0f), arm, up, f, 0.65f, 0.1f, 0.65f, Colour(Dark));
+			b.Tube(new Vector3(0f, 0.4f, 0f), new Vector3(0f, top, 0f), 0.48f, 0.34f, Colour(Steel));
+			b.Box(new Vector3(0f, mid, 0f), arm, up, f, 0.55f, 0.6f, 0.55f, Colour(Steel));
+			float reach = at + (float)SignalAhead.BeaconOut + 1.4f;
+			b.Tube(new Vector3(0f, mid, 0f), arm * reach + up * mid, 0.3f, 0.16f, Colour(Steel));
+
+			// The diamond, a little in front of the arm toward the drivers: a plate with its yellow face and a grey back and edges.
+			Vector3 c = arm * at + up * mid + f * 0.45f;
+			Vector3 s = Vector3.Cross(up, f).normalized;
+			// Across its face as the drivers see it, left to right (the drivers look along -f: their right is f x up).
+			Vector3 right = Vector3.Cross(f, up).normalized;
+			Vector3 ff = c + f * 0.05f, bf = c - f * 0.05f;
+			Vector3 T = up * half, R = right * half;
+			face.Tri(ff + T, ff + R, ff, f, new Vector2(0.5f, 1f));
+			face.Tri(ff + R, ff - T, ff, f, new Vector2(1f, 0.5f));
+			face.Tri(ff - T, ff - R, ff, f, new Vector2(0.5f, 0f));
+			face.Tri(ff - R, ff + T, ff, f, new Vector2(0f, 0.5f));
+			FaceUv(face, ff, T, R);
+			Vector2 grey = Colour(Steel);
+			b.Quad(bf + T, bf + R, bf - T, bf - R, -f, grey);
+			Vector3[] rim = { T, R, -T, -R };
+			for (int k = 0; k < 4; k++)
+			{
+				Vector3 p = rim[k], q = rim[(k + 1) % 4], n = (p + q).normalized;
+				b.Quad(ff + p, ff + q, bf + q, bf + p, n, grey);
+			}
+			// Its brackets to the arm, behind it.
+			b.Box(arm * at + up * mid + f * 0.2f, arm, up, f, 0.12f, half * 0.8f, 0.2f, Colour(Dark));
+
+			// The RED panel in the diamond's top, above SIGNAL: a dark rim proud of the face, the legend's face just in front of it.
+			float bh = (float)SignalAhead.BoxHalfH, bw = (float)SignalAhead.BoxHalfW;
+			Vector3 bc = ff + up * (float)SignalAhead.BoxUp + f * 0.04f;
+			b.Box(bc, s, up, f, bw + 0.08f, bh + 0.08f, 0.04f, Colour(Dark));
+			Vector3 bfc = bc + f * 0.05f;
+			Vector3 bx = right * bw, by = up * bh;
+			box.QuadUv(bfc - bx - by, bfc + bx - by, bfc + bx + by, bfc - bx + by, f, new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(0f, 1f));
+
+			// A beacon either side at the arm: a yellow one-lens head, its lens and visor toward the drivers, its back clear in front of the arm (the owner: it clipped it).
+			for (int k = 0; k < 2; k++)
+			{
+				float sideOut = (k == 0 ? -1f : 1f) * (float)SignalAhead.BeaconOut;
+				Vector3 hc = arm * at + right * sideOut + up * mid + f * 0.62f;
+				b.Box(hc, s, up, f, 0.55f, 0.6f, 0.4f, Colour(Yellow));
+				b.Box(hc - f * 0.1f, s, up, f, 0.75f, 0.8f, 0.04f, Colour(Black));
+				b.Box(hc - f * 0.42f, s, up, f, 0.12f, 0.12f, 0.2f, Colour(Dark));
+				Vector3 lens = hc + f * 0.41f;
+				beacons[k].Disc(lens, f, 0.42f, 12, Vector2.zero);
+				b.Box(lens + f * 0.3f + up * 0.47f, s, up, f, 0.5f, 0.03f, 0.3f, Colour(Yellow));
+			}
+			return top;
+		}
+
+		/// <summary>The diamond's face triangles' corners' UVs (the middle at the texture's middle), the last twelve vertices of <paramref name="face"/>.</summary>
+		private static void FaceUv(Builder face, Vector3 c, Vector3 T, Vector3 R)
+		{
+			Vector3 right = R.normalized, up = T.normalized;
+			float half = T.magnitude;
+			for (int i = face.V.Count - 12; i < face.V.Count; i++)
+			{
+				Vector3 d = face.V[i] - c;
+				face.Uv[i] = new Vector2(0.5f + Vector3.Dot(d, right) / (2f * half), 0.5f + Vector3.Dot(d, up) / (2f * half));
+			}
+		}
+
 		/// <summary>
 		/// One three-light head centred at <paramref name="c"/>, facing <paramref name="f"/>: a yellow housing, a black backplate with a
 		/// yellow border round its front, and red over amber over green lenses under yellow cap visors; or (<paramref name="arrows"/>) a

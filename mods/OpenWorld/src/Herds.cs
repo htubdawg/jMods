@@ -4,9 +4,11 @@ using System.Collections.Generic;
 namespace HalfGripOpenWorld
 {
 	/// <summary>
-	/// Where a deer could live, fixed with the map: places along the quiet roads (country lanes, now and then a secondary road, never
-	/// the main roads) where woods meet open ground beside the road, the edges deer live on, and the road can be crossed there (no
-	/// bridge, no junction, no other road near, no house near, no water or drop across it). Which of them get herds is drawn each race
+	/// Where a deer could live, fixed with the map: places along the quiet roads (country lanes, now and then a secondary road) and the
+	/// highway (the owner, 2026-12-01: "we should absolutely have deer on the highway"; never the primary roads) where woods meet open
+	/// ground beside the road, the edges deer live on, and the road can be crossed there (no bridge, no junction, no other road near, no
+	/// house near, no water or drop across it). Over the highway a deer bounds over the guard rail and K-rail where they are in its way
+	/// (<see cref="DeerHops"/>, drawn). Which of them get herds is drawn each race
 	/// by <see cref="Herds"/>.
 	///
 	/// Built once from the layout (a pure function of it), under the world's determinism rules.
@@ -32,6 +34,9 @@ namespace HalfGripOpenWorld
 		/// <summary>Sites are looked for this far apart along a road.</summary>
 		private const double Step = 110.0;
 
+		/// <summary>No highway crossing this near the trunk's ends (its tunnels).</summary>
+		private const double TrunkEnds = 400.0;
+
 		/// <summary>How far out the cover each side is looked at.</summary>
 		private static readonly double[] CoverOut = { 18.0, 40.0, 75.0 };
 
@@ -56,16 +61,18 @@ namespace HalfGripOpenWorld
 				for (int r = 0; r < Network.Roads.Count; r++)
 				{
 					Network.Road road = Network.Roads[r];
-					if (road.Kind != RoadKind.Lane && road.Kind != RoadKind.Secondary)
+					if (road.Kind != RoadKind.Lane && road.Kind != RoadKind.Secondary && road.Kind != RoadKind.Trunk)
 					{
 						continue;
 					}
 					int n = road.Count;
 					double length = road.S[n - 1];
-					double next = 60.0;
+					// The highway's ends are its tunnels (the wrap): no deer near them.
+					double ends = road.Kind == RoadKind.Trunk ? TrunkEnds : 60.0;
+					double next = ends;
 					for (int i = 1; i < n - 1; i++)
 					{
-						if (road.S[i] < next || length - road.S[i] < 60.0)
+						if (road.S[i] < next || length - road.S[i] < ends)
 						{
 							continue;
 						}
@@ -113,25 +120,45 @@ namespace HalfGripOpenWorld
 			}
 			double nx = -tz / tl, nz = tx / tl;
 			double half = road.Half;
-			// No other road near the crossing (a junction, a drive's mouth, a track alongside).
+			// No other road near the crossing (a junction, a drive's mouth, a track alongside). The crossed road's own centre line is
+			// half + 7 from these points; on the highway (half 46) the test is how near another road's centre line comes, at most 25.
+			double near0 = Math.Min(half + 5.0, 25.0), near1 = Math.Min(half + 4.0, 24.0);
 			for (int side = -1; side <= 1; side += 2)
 			{
 				double px = cx + nx * side * (half + 7.0), pz = cz + nz * side * (half + 7.0);
-				if (Network.Nearest(px, pz, 40.0, RoadKind.Trunk) < half + 5.0)
+				if (Network.Nearest(px, pz, 40.0, RoadKind.Trunk) < near0)
 				{
 					return false;
 				}
 				px = cx + nx * side * (half + 7.0) + tx / tl * 20.0;
 				pz = cz + nz * side * (half + 7.0) + tz / tl * 20.0;
-				if (Network.Nearest(px, pz, 40.0, RoadKind.Trunk) < half + 4.0)
+				if (Network.Nearest(px, pz, 40.0, RoadKind.Trunk) < near1)
 				{
 					return false;
 				}
 				px = cx + nx * side * (half + 7.0) - tx / tl * 20.0;
 				pz = cz + nz * side * (half + 7.0) - tz / tl * 20.0;
-				if (Network.Nearest(px, pz, 40.0, RoadKind.Trunk) < half + 4.0)
+				if (Network.Nearest(px, pz, 40.0, RoadKind.Trunk) < near1)
 				{
 					return false;
+				}
+			}
+			// On the highway: not where the median opens or a bay is cut (a junction's), nor near either.
+			if (road.Kind == RoadKind.Trunk)
+			{
+				foreach (TrunkLanes.Zone zone in TrunkLanes.Zones)
+				{
+					if (zone.Road == r && road.S[i] > zone.S0 - 150.0 && road.S[i] < zone.S1 + 150.0)
+					{
+						return false;
+					}
+				}
+				foreach (TrunkLanes.Junction j in TrunkLanes.Junctions)
+				{
+					if (j.Road == r && Math.Abs(road.S[i] - j.S) < 200.0)
+					{
+						return false;
+					}
 				}
 			}
 			if (!Herds.AwayFromHomes(cx, cz, 90.0))
@@ -503,12 +530,15 @@ namespace HalfGripOpenWorld
 		/// Whether (x, z) is clear for a deer to stand or walk off the road: off every road's paving by <paramref name="margin"/> (the big roads by
 		/// more), off the lots, the courses' ground and houses.
 		/// </summary>
-		internal static bool Clear(double x, double z, double margin)
+		internal static bool Clear(double x, double z, double margin, Group g = null)
 		{
+			// Near the group's own crossing (its verge points) the big roads' extra is waived: the deer goes over the road there, and its
+			// verge points are 5 off the paving (which kept groups on secondary roads and the highway from ever crossing).
+			bool verge = g != null && (Near(x, z, g.LeftX, g.LeftZ, VergeReach) || Near(x, z, g.RightX, g.RightZ, VergeReach));
 			for (RoadKind kind = RoadKind.Trunk; kind <= RoadKind.Rally; kind++)
 			{
 				// The main roads by more: busy, and their banks are big.
-				double keep = Network.HalfOf(kind) + margin + (kind <= RoadKind.Secondary ? 6.0 : 0.0);
+				double keep = Network.HalfOf(kind) + margin + (kind <= RoadKind.Secondary && !verge ? 6.0 : 0.0);
 				if (Network.Nearest(x, z, keep + 1.0, kind, kind) < keep)
 				{
 					return false;
@@ -517,8 +547,17 @@ namespace HalfGripOpenWorld
 			return !Town.Taken(x, z, 4.0) && !Circuit.Covered(x, z, 8.0) && !Rally.Covered(x, z, 4.0) && !HillClimb.Covered(x, z, 4.0) && Places.At(x, z) == null;
 		}
 
-		/// <summary>A leg off the road: passable and clear all along.</summary>
-		private static bool Walkable(double ax, double az, double bx, double bz, double margin)
+		/// <summary>How near a group's verge points the big roads' extra keep is waived (<see cref="Clear"/>).</summary>
+		private const double VergeReach = 15.0;
+
+		private static bool Near(double x, double z, double px, double pz, double r)
+		{
+			double dx = x - px, dz = z - pz;
+			return dx * dx + dz * dz < r * r;
+		}
+
+		/// <summary>A leg off the road: passable and clear all along (near group g's crossing as <see cref="Clear"/> allows).</summary>
+		internal static bool Walkable(double ax, double az, double bx, double bz, double margin, Group g = null)
 		{
 			if (!Passable(ax, az, bx, bz))
 			{
@@ -530,7 +569,7 @@ namespace HalfGripOpenWorld
 			for (int k = 0; k <= steps; k++)
 			{
 				double f = (double)k / steps;
-				if (!Clear(ax + dx * f, az + dz * f, margin))
+				if (!Clear(ax + dx * f, az + dz * f, margin, g))
 				{
 					return false;
 				}
@@ -776,7 +815,7 @@ namespace HalfGripOpenWorld
 					continue; // tested when the site was found
 				}
 				// Off the road along the leg, by a little less than the spots are (the crossing's verge points are 5 off the paving).
-				if (!Walkable(p[k].x, p[k].z, p[k + 1].x, p[k + 1].z, 2.0))
+				if (!Walkable(p[k].x, p[k].z, p[k + 1].x, p[k + 1].z, 2.0, g))
 				{
 					return false;
 				}
@@ -923,7 +962,8 @@ namespace HalfGripOpenWorld
 				depart += g.Members[e].Gap * gapScale;
 			}
 			bool cross = g.Spots[a].Side != g.Spots[b].Side;
-			bool trot = cross && U(g, k, 254, 1) < 0.35;
+			// Over the highway always at a trot (a deer hurries over four lanes, and bounds its rails).
+			bool trot = cross && (g.Site.Half > 30.0 || U(g, k, 254, 1) < 0.35);
 			int back = cross && n > 1 && U(g, k, 254, 2) < 0.3 ? 1 + (int)Math.Floor(U(g, k, 254, 3) * (n - 1)) : -1;
 			// Single file: every deer on the same line between the spots' middles (the line the legs were tested along), a hair apart
 			// over the road so they do not walk in each other's hoofprints exactly.

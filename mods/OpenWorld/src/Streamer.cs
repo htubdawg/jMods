@@ -97,6 +97,8 @@ namespace HalfGripOpenWorld
 			internal Plant[] Trees;
 			internal Plant[] Grass;
 			internal RoadMeshData Road;
+			/// <summary>The trunk's grass median: the trunk's material, the ground's grip.</summary>
+			internal RoadMeshData Median;
 			internal RoadMeshData Verges;
 			internal RoadMeshData Sidewalks;
 			internal RoadMeshData Tracks;
@@ -435,7 +437,7 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>The tile parts a car drives on (see <see cref="Make"/>): a reset on one leaves the car there.</summary>
-		private static readonly HashSet<string> driven = new HashSet<string> { "Roads", "Sidewalks", "Tracks", "Circuit", "Gravel", "Buildings" };
+		private static readonly HashSet<string> driven = new HashSet<string> { "Roads", "Median", "Sidewalks", "Tracks", "Circuit", "Gravel", "Buildings" };
 
 		/// <summary>True if one of the tiles' driven surfaces is at ground level at world (x, z) (a bridge's deck high over the ground is not: the car is moved off it).</summary>
 		private bool Driveable(double x, double z)
@@ -700,7 +702,7 @@ namespace HalfGripOpenWorld
 			Buildings.Data buildings = HalfGripOpenWorld.Buildings.Build(tx, tz, TileSize);
 			Foliage.Scatter(tx, tz, TileSize, Pixels, covers, Network.Clearance(tx, tz, TileSize, Pixels), h, side, (float)step, buildings.Footprints, out Plant[] trees, out Plant[] grass);
 			RoadMeshData circuit = CircuitMesh.Build(tx, tz, TileSize, out RoadMeshData gravel);
-			RoadMeshData road = RoadMesh.Build(tx, tz, TileSize, new TerrainGrid(x0, z0, side, h), out RoadMeshData verges, out RoadMeshData sidewalks, out RoadMeshData tracks);
+			RoadMeshData road = RoadMesh.Build(tx, tz, TileSize, new TerrainGrid(x0, z0, side, h), out RoadMeshData verges, out RoadMeshData sidewalks, out RoadMeshData tracks, out RoadMeshData median);
 			return new Heights
 			{
 				Tx = tx,
@@ -712,6 +714,7 @@ namespace HalfGripOpenWorld
 				Trees = trees,
 				Grass = grass,
 				Road = road,
+				Median = median,
 				Verges = verges,
 				Sidewalks = sidewalks,
 				Tracks = tracks,
@@ -1043,6 +1046,7 @@ namespace HalfGripOpenWorld
 			owned.Mesh = mesh;
 			owned.Texture = texture;
 			Part(go.transform, "Roads", data, data.Road, roadMaterials, true, 1f, 1f);
+			Part(go.transform, "Median", data, data.Median, roadMaterials, true, GroundGrip, GroundDrag);
 			Part(go.transform, "Verges", data, data.Verges, new[] { vergeMaterial }, true, VergeGrip, VergeDrag);
 			Part(go.transform, "Sidewalks", data, data.Sidewalks, new[] { sidewalkMaterial }, true, 1f, 1f);
 			Part(go.transform, "Tracks", data, data.Tracks, trackMaterials, true, TrackGrip, TrackDrag);

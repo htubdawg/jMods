@@ -35,6 +35,9 @@ namespace HalfGripOpenWorld
 		/// speed it must come down at to bounce, and what a bounce keeps of its way up and along.</summary>
 		internal const double MostLaunch = 9.0, BounceFrom = 9.0, BounceUp = 0.18, BounceAlong = 0.45;
 
+		/// <summary>A body meets a highway rail with its middle this near the rail's line, below its top (the K-rail's, the taller).</summary>
+		internal const double RailMeets = 2.0, RailTop = 2.7;
+
 		/// <summary>How long a shot deer takes to fall over.</summary>
 		internal const double FallSeconds = 0.75;
 
@@ -100,8 +103,10 @@ namespace HalfGripOpenWorld
 			/// <summary>
 			/// Where the body is at race time <paramref name="t"/>, over the ground <paramref name="ground"/> (scene height at world x, z),
 			/// falling at <paramref name="gravity"/> (units a second, a second; positive). Times before the last asked give the last.
+			/// <paramref name="rail"/>, if given, is how far a point is from the highway's nearest rail (<see cref="DeerHops.Nearest"/>):
+			/// a body low enough to meet one stops against it and drops there, rather than sliding through.
 			/// </summary>
-			internal Pose At(double t, Func<double, double, double> ground, double gravity)
+			internal Pose At(double t, Func<double, double, double> ground, double gravity, Func<double, double, double> rail = null)
 			{
 				double s = Kill.Scale > 0.0 ? Kill.Scale : 1.0;
 				if (Kill.How == How.Shot)
@@ -113,6 +118,7 @@ namespace HalfGripOpenWorld
 				while (!still && time + Step <= until + 1e-9)
 				{
 					time += Step;
+					double px = x, pz = z;
 					if (landed < 0.0)
 					{
 						vy -= gravity * Step;
@@ -121,6 +127,7 @@ namespace HalfGripOpenWorld
 						z += vz * Step;
 						roll += spin * Step;
 						yaw += turn * Step;
+						Railed(rail, px, pz, ground(x, z), lift);
 						double g = ground(x, z);
 						if (y - lift <= g && vy >= 0.0)
 						{
@@ -165,6 +172,7 @@ namespace HalfGripOpenWorld
 						}
 						x += vx * Step;
 						z += vz * Step;
+						Railed(rail, px, pz, ground(x, z), lift);
 						y = ground(x, z) + lift;
 						double k = Math.Min(1.0, (time - landed) / Settle);
 						roll = rollFrom + (rollTo - rollFrom) * (k * k * (3.0 - 2.0 * k));
@@ -188,6 +196,22 @@ namespace HalfGripOpenWorld
 					Down = landed >= 0.0,
 					Limp = landed < 0.0 ? 0.0 : Math.Min(1.0, (time - landed) / (Settle * 2.0)),
 				};
+			}
+
+			/// <summary>
+			/// A body that has just come up against a rail (its middle within <see cref="RailMeets"/> of one, from further off) low
+			/// enough to meet it (its underside below the rail's top): back to where it was, its way along stopped; it drops there.
+			/// </summary>
+			private void Railed(Func<double, double, double> rail, double px, double pz, double g, double lift)
+			{
+				if (rail == null || y - lift > g + RailTop || rail(x, z) >= RailMeets || rail(px, pz) < RailMeets)
+				{
+					return;
+				}
+				x = px;
+				z = pz;
+				vx = 0.0;
+				vz = 0.0;
 			}
 
 			/// <summary>Shot: it falls over sideways about its hooves, quicker as it goes, and lies where it stood.</summary>

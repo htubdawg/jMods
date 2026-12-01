@@ -99,11 +99,12 @@ namespace HalfGripOpenWorld
 		/// <summary>
 		/// The tile's paved roads, and in <paramref name="verges"/> their verges, in <paramref name="sidewalks"/> the sidewalks of town and
 		/// village streets, in <paramref name="tracks"/> the farm tracks and footpaths; null if it has none. <paramref name="terrain"/>
-		/// gives the drawn ground's height, which each verge and soft edge comes down to.
+		/// gives the drawn ground's height, which each verge and soft edge comes down to. <paramref name="median"/> holds the trunk's
+		/// grass median, drawn with the trunk's own material but a part of its own so it handles as the ground does, not as tarmac.
 		/// </summary>
-		internal static RoadMeshData Build(int tx, int tz, float tileSize, TerrainGrid terrain, out RoadMeshData verges, out RoadMeshData sidewalks, out RoadMeshData tracks)
+		internal static RoadMeshData Build(int tx, int tz, float tileSize, TerrainGrid terrain, out RoadMeshData verges, out RoadMeshData sidewalks, out RoadMeshData tracks, out RoadMeshData median)
 		{
-			verges = sidewalks = tracks = null;
+			verges = sidewalks = tracks = median = null;
 			List<long> pieces = Network.PiecesIn(tx, tz, tileSize);
 			if (pieces == null || pieces.Count == 0)
 			{
@@ -113,6 +114,7 @@ namespace HalfGripOpenWorld
 			Mesher sides = new Mesher(tx * (double)tileSize, tz * (double)tileSize, 1);
 			Mesher walks = new Mesher(tx * (double)tileSize, tz * (double)tileSize, 1);
 			Mesher ribbons = new Mesher(tx * (double)tileSize, tz * (double)tileSize, DriveMaterial + 1);
+			Mesher grass = new Mesher(tx * (double)tileSize, tz * (double)tileSize, Shingles + 1);
 			List<(double t0, double t1)> spans = new List<(double, double)>();
 			List<(double apex, int side, double from, double to)> fans = new List<(double, int, double, double)>();
 			foreach (long piece in pieces)
@@ -134,7 +136,7 @@ namespace HalfGripOpenWorld
 					for (int c = 0; c < cuts; c++)
 					{
 						double a = t0 + (t1 - t0) * c / cuts, b = c == cuts - 1 ? t1 : t0 + (t1 - t0) * (c + 1) / cuts;
-						Strip(roads, road, i, a, b, bridge);
+						Strip(roads, grass, road, i, a, b, bridge);
 					}
 				}
 				if (road.Kind == RoadKind.Trunk)
@@ -183,6 +185,7 @@ namespace HalfGripOpenWorld
 			verges = sides.Done();
 			sidewalks = walks.Done();
 			tracks = ribbons.Done();
+			median = grass.Done();
 			return roads.Done();
 		}
 
@@ -280,7 +283,7 @@ namespace HalfGripOpenWorld
 			float lo, hi;
 			switch (hub.Kind)
 			{
-				case RoadKind.Trunk: lo = 12.5f / 80f; hi = 21.5f / 80f; break;
+				case RoadKind.Trunk: lo = (12.5f + TrunkLanes.Shift) / TrunkLanes.Width; hi = (21.5f + TrunkLanes.Shift) / TrunkLanes.Width; break;
 				case RoadKind.Primary: lo = 3.5f / 28f; hi = 12.5f / 28f; break;
 				case RoadKind.Secondary: lo = 2.5f / 24f; hi = 10.5f / 24f; break;
 				case RoadKind.Street: lo = 0.5f / 20f; hi = 8.5f / 20f; break;
@@ -552,7 +555,7 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>Columns of the trunk's texture the junction paint samples: the solid white edge line, the yellow line by the median.</summary>
-		private const float TrunkSolid = 3.5f / 80f, TrunkYellow = 26.5f / 80f;
+		private const float TrunkSolid = (3.5f + TrunkLanes.Shift) / TrunkLanes.Width, TrunkYellow = (26.5f + TrunkLanes.Shift) / TrunkLanes.Width;
 		/// <summary>The paint stands this far over the surface, so it is drawn over it.</summary>
 		private const float PaintLift = 0.03f;
 		/// <summary>How far out from the centre line the asphalt laid over the median reaches: over the yellow line by the median, to the inner lane.</summary>
@@ -644,16 +647,16 @@ namespace HalfGripOpenWorld
 			}
 		}
 
-		/// <summary>The trunk's white edge line, from the centre line (texture column 3's middle, 80 across).</summary>
-		private const double EdgeOff = 40.0 - 3.5;
+		/// <summary>The trunk's white edge line, from the centre line (its texture column's middle).</summary>
+		private const double EdgeOff = TrunkLanes.Half - TrunkLanes.Shift - 3.5;
 		/// <summary>The edge line is broken this far past the side road's paving each way (its flared mouth).</summary>
 		private const double EdgeGapFlare = 8.0;
 		/// <summary>A bay's white line is dotted for this far past its taper (the rest solid to the junction).</summary>
 		private const double EntryDotted = 60.0;
 		/// <summary>The dotted line's dashes and gaps along the road (MUTCD's dotted lane line, 3 ft on and 9 ft off, at the game's scale).</summary>
 		private const double DotOn = 3.0, DotOff = 9.0;
-		/// <summary>The plain asphalt columns of the trunk's texture (4 to 13, between the edge line and the lane line), one unit each.</summary>
-		private const double AsphaltCol0 = 4.0, AsphaltCols = 9.5;
+		/// <summary>The plain asphalt columns of the trunk's texture (between the edge line and the lane line), one unit each.</summary>
+		private const double AsphaltCol0 = 4.0 + TrunkLanes.Shift, AsphaltCols = 9.5;
 
 		/// <summary>The white line a unit wide at offset <paramref name="off"/>, from <paramref name="s0"/> to <paramref name="s1"/> along the road, clipped to fractions a to b of piece i.</summary>
 		private static void WhiteLine(Mesher m, Network.Road road, int i, double a, double b, double s0, double s1, double off)
@@ -699,8 +702,8 @@ namespace HalfGripOpenWorld
 				double a0 = loA + wa * k / n, a1 = loA + wa * (k + 1) / n, b0 = loB + wb * k / n, b1 = loB + wb * (k + 1) / n;
 				Vector3 la = PaintAt(m, road, i, ta, a1, lift), lb = PaintAt(m, road, i, tb, b1, lift);
 				Vector3 ra = PaintAt(m, road, i, ta, a0, lift), rb = PaintAt(m, road, i, tb, b0, lift);
-				float u0 = (float)(AsphaltCol0 / 80.0);
-				m.Quad(Paving(RoadKind.Trunk), la, lb, ra, rb, new Vector2(u0 + (float)((a1 - a0) / 80.0), va), new Vector2(u0 + (float)((b1 - b0) / 80.0), vb), new Vector2(u0, va), new Vector2(u0, vb));
+				float u0 = (float)(AsphaltCol0 / TrunkLanes.Width);
+				m.Quad(Paving(RoadKind.Trunk), la, lb, ra, rb, new Vector2(u0 + (float)((a1 - a0) / TrunkLanes.Width), va), new Vector2(u0 + (float)((b1 - b0) / TrunkLanes.Width), vb), new Vector2(u0, va), new Vector2(u0, vb));
 			}
 		}
 
@@ -720,8 +723,14 @@ namespace HalfGripOpenWorld
 		private const double RailFoot = 1.0, RailBreak = 0.75, RailTop = 0.3, RailBreakY = 0.9, RailTopY = 2.7;
 
 		/// <summary>
-		/// The trunk's K-rails (<see cref="TrunkLanes.Rails"/>) down the middle of the median over piece i where it is drawn: concrete,
-		/// Jersey profile, solid (in the road mesh, so in its collider), its ends closed off.
+		/// How far from the centre line each K-rail's middle stands: on the median's grass at its edge, its traffic face just short of the
+		/// inner shoulder, as a permanent median barrier lines its carriageway (the owner, 2026-12-01: not down the middle of the median).
+		/// </summary>
+		internal const double KRailMid = TrunkLanes.MedianHalf - RailFoot - 0.3;
+
+		/// <summary>
+		/// The trunk's K-rails (<see cref="TrunkLanes.Rails"/>) over piece i where it is drawn: one along each carriageway's median edge
+		/// (<see cref="KRailMid"/>), concrete, Jersey profile, solid (in the road mesh, so in its collider), its ends closed off.
 		/// </summary>
 		private static void KRail(Mesher m, int r, Network.Road road, int i, List<(double t0, double t1)> spans)
 		{
@@ -747,30 +756,39 @@ namespace HalfGripOpenWorld
 					{
 						continue;
 					}
-					int steps = Math.Max(1, (int)Math.Ceiling((b - a) * (sb - sa) / 20.0));
-					for (int k = 0; k < steps; k++)
+					for (int run = -1; run <= 1; run += 2)
 					{
-						double ta = a + (b - a) * k / steps, tb = a + (b - a) * (k + 1) / steps;
-						// Outward: across the road at this step (from the rail's middle to each foot), and up for the top.
-						Vector3 across = RailPoint(m, road, i, ta, 1.0, 0.0) - RailPoint(m, road, i, ta, -1.0, 0.0);
-						for (int side = -1; side <= 1; side += 2)
-						{
-							Vector3 outward = across * side;
-							m.Face(Concrete, RailPoint(m, road, i, ta, side * RailFoot, 0.0), RailPoint(m, road, i, tb, side * RailFoot, 0.0), RailPoint(m, road, i, ta, side * RailBreak, RailBreakY), RailPoint(m, road, i, tb, side * RailBreak, RailBreakY), outward);
-							m.Face(Concrete, RailPoint(m, road, i, ta, side * RailBreak, RailBreakY), RailPoint(m, road, i, tb, side * RailBreak, RailBreakY), RailPoint(m, road, i, ta, side * RailTop, RailTopY), RailPoint(m, road, i, tb, side * RailTop, RailTopY), outward);
-						}
-						m.Face(Concrete, RailPoint(m, road, i, ta, -RailTop, RailTopY), RailPoint(m, road, i, tb, -RailTop, RailTopY), RailPoint(m, road, i, ta, RailTop, RailTopY), RailPoint(m, road, i, tb, RailTop, RailTopY), Vector3.up);
+						KRailRun(m, road, i, a, b, run * KRailMid, sa, sb, rail);
 					}
-					// The ends closed off where the rail starts or stops on this piece, facing away along the road.
-					Vector3 along = RailPoint(m, road, i, b, 0.0, 0.0) - RailPoint(m, road, i, a, 0.0, 0.0);
-					foreach (double t in new[] { a, b })
-					{
-						double st = sa + (sb - sa) * t;
-						if (Math.Abs(st - rail.S0) < 0.01 || Math.Abs(st - rail.S1) < 0.01)
-						{
-							m.Face(Concrete, RailPoint(m, road, i, t, -RailFoot, 0.0), RailPoint(m, road, i, t, RailFoot, 0.0), RailPoint(m, road, i, t, -RailTop, RailTopY), RailPoint(m, road, i, t, RailTop, RailTopY), t == a ? -along : along);
-						}
-					}
+				}
+			}
+		}
+
+		/// <summary>One K-rail over fractions a to b of piece i, its middle <paramref name="c"/> left of the centre line.</summary>
+		private static void KRailRun(Mesher m, Network.Road road, int i, double a, double b, double c, double sa, double sb, TrunkLanes.Rail rail)
+		{
+			int steps = Math.Max(1, (int)Math.Ceiling((b - a) * (sb - sa) / 20.0));
+			for (int k = 0; k < steps; k++)
+			{
+				double ta = a + (b - a) * k / steps, tb = a + (b - a) * (k + 1) / steps;
+				// Outward: across the road at this step (from the rail's middle to each foot), and up for the top.
+				Vector3 across = RailPoint(m, road, i, ta, c + 1.0, 0.0) - RailPoint(m, road, i, ta, c - 1.0, 0.0);
+				for (int side = -1; side <= 1; side += 2)
+				{
+					Vector3 outward = across * side;
+					m.Face(Concrete, RailPoint(m, road, i, ta, c + side * RailFoot, 0.0), RailPoint(m, road, i, tb, c + side * RailFoot, 0.0), RailPoint(m, road, i, ta, c + side * RailBreak, RailBreakY), RailPoint(m, road, i, tb, c + side * RailBreak, RailBreakY), outward);
+					m.Face(Concrete, RailPoint(m, road, i, ta, c + side * RailBreak, RailBreakY), RailPoint(m, road, i, tb, c + side * RailBreak, RailBreakY), RailPoint(m, road, i, ta, c + side * RailTop, RailTopY), RailPoint(m, road, i, tb, c + side * RailTop, RailTopY), outward);
+				}
+				m.Face(Concrete, RailPoint(m, road, i, ta, c - RailTop, RailTopY), RailPoint(m, road, i, tb, c - RailTop, RailTopY), RailPoint(m, road, i, ta, c + RailTop, RailTopY), RailPoint(m, road, i, tb, c + RailTop, RailTopY), Vector3.up);
+			}
+			// The ends closed off where the rail starts or stops on this piece, facing away along the road.
+			Vector3 along = RailPoint(m, road, i, b, c, 0.0) - RailPoint(m, road, i, a, c, 0.0);
+			foreach (double t in new[] { a, b })
+			{
+				double st = sa + (sb - sa) * t;
+				if (Math.Abs(st - rail.S0) < 0.01 || Math.Abs(st - rail.S1) < 0.01)
+				{
+					m.Face(Concrete, RailPoint(m, road, i, t, c - RailFoot, 0.0), RailPoint(m, road, i, t, c + RailFoot, 0.0), RailPoint(m, road, i, t, c - RailTop, RailTopY), RailPoint(m, road, i, t, c + RailTop, RailTopY), t == a ? -along : along);
 				}
 			}
 		}
@@ -812,8 +830,9 @@ namespace HalfGripOpenWorld
 			return RailPoint(m, road, i, t, off, lift);
 		}
 
-		/// <summary>The road's surface over fractions a to b of piece i, and a bridge's sides and parapets.</summary>
-		private static void Strip(Mesher m, Network.Road road, int i, double a, double b, bool bridge)
+		/// <summary>The road's surface over fractions a to b of piece i, and a bridge's sides and parapets; the trunk's grass median in
+		/// <paramref name="grass"/>.</summary>
+		private static void Strip(Mesher m, Mesher grass, Network.Road road, int i, double a, double b, bool bridge)
 		{
 			if (road.Wide > 0.0 && !bridge)
 			{
@@ -827,7 +846,22 @@ namespace HalfGripOpenWorld
 			Vector3 la = m.At(road, i, a, 1, 0.0), lb = m.At(road, i, b, 1, 0.0);
 			Vector3 ra = m.At(road, i, a, -1, 0.0), rb = m.At(road, i, b, -1, 0.0);
 			float va = V(road, i, a), vb = V(road, i, b);
-			m.Quad(Paving(road.Kind), la, lb, ra, rb, new Vector2(0f, va), new Vector2(0f, vb), new Vector2(1f, va), new Vector2(1f, vb));
+			if (road.Kind == RoadKind.Trunk)
+			{
+				// The carriageways either side of the median, and the median's grass between them a part of its own (the owner: it
+				// handled as the road did). The texture's columns run from the left edge, a unit each.
+				float uIn = (float)((TrunkLanes.Half - TrunkLanes.MedianHalf) / TrunkLanes.Width), uOut = 1f - uIn;
+				Vector3 ia = RailPoint(m, road, i, a, TrunkLanes.MedianHalf, 0.0), ib = RailPoint(m, road, i, b, TrunkLanes.MedianHalf, 0.0);
+				Vector3 ja = RailPoint(m, road, i, a, -TrunkLanes.MedianHalf, 0.0), jb = RailPoint(m, road, i, b, -TrunkLanes.MedianHalf, 0.0);
+				int mat = Paving(road.Kind);
+				m.Quad(mat, la, lb, ia, ib, new Vector2(0f, va), new Vector2(0f, vb), new Vector2(uIn, va), new Vector2(uIn, vb));
+				grass.Quad(mat, ia, ib, ja, jb, new Vector2(uIn, va), new Vector2(uIn, vb), new Vector2(uOut, va), new Vector2(uOut, vb));
+				m.Quad(mat, ja, jb, ra, rb, new Vector2(uOut, va), new Vector2(uOut, vb), new Vector2(1f, va), new Vector2(1f, vb));
+			}
+			else
+			{
+				m.Quad(Paving(road.Kind), la, lb, ra, rb, new Vector2(0f, va), new Vector2(0f, vb), new Vector2(1f, va), new Vector2(1f, vb));
+			}
 			if (bridge && Covered(road, i, out bool first, out bool last))
 			{
 				CoveredPiece(m, road, i, a, b, first && a <= 0.0, last && b >= 1.0);
@@ -888,7 +922,7 @@ namespace HalfGripOpenWorld
 		{
 			switch (kind)
 			{
-				case RoadKind.Trunk: return 80;
+				case RoadKind.Trunk: return TrunkLanes.Width;
 				case RoadKind.Primary: return 28;
 				case RoadKind.Secondary: return 24;
 				case RoadKind.Street: return 20;
@@ -1612,7 +1646,7 @@ namespace HalfGripOpenWorld
 		}
 
 		/// <summary>
-		/// One pixel per unit across (80) and along (40), as <see cref="TrunkLanes"/>' cross-section: a paved shoulder of 4, two lanes of
+		/// One pixel per unit across (<see cref="TrunkLanes.Width"/>) and along (40), as <see cref="TrunkLanes"/>' cross-section: a paved shoulder of <see cref="TrunkLanes.OuterShoulder"/> (room to park), two lanes of
 		/// 11 (white edge line, dashed lane line), a shoulder of 2 by the median with a yellow line, and a grass median 24 wide, flush
 		/// with the road (a player may drive across it). The junctions' openings and bays are painted over it (<see cref="TrunkPaint"/>),
 		/// sampling its columns: <see cref="TrunkSolid"/>, <see cref="TrunkYellow"/>.
@@ -1622,23 +1656,24 @@ namespace HalfGripOpenWorld
 			Color asphalt = new Color(0.27f, 0.27f, 0.29f);
 			Color white = new Color(0.86f, 0.86f, 0.82f);
 			Color yellow = new Color(0.85f, 0.70f, 0.20f);
-			Texture2D t = Blank(80, (int)TextureLength, asphalt, false);
-			// The median's grass (offsets within 12 of the centre: columns 28 to 51), tufts lighter and darker.
+			int o = TrunkLanes.Shift;
+			Texture2D t = Blank(TrunkLanes.Width, (int)TextureLength, asphalt, false);
+			// The median's grass (offsets within 12 of the centre), tufts lighter and darker.
 			Color grass = new Color(0.36f, 0.47f, 0.24f);
 			for (int y = 0; y < t.height; y++)
 			{
-				for (int x = 28; x < 52; x++)
+				for (int x = 28 + o; x < 52 + o; x++)
 				{
-					float g = ((int)(Noise.Mix((ulong)(y * 80 + x) * 2654435761UL + 11UL) >> 61) - 3.5f) * 0.025f;
+					float g = ((int)(Noise.Mix((ulong)(y * 80 + x - o) * 2654435761UL + 11UL) >> 61) - 3.5f) * 0.025f;
 					t.SetPixel(x, y, new Color(grass.r + g, grass.g + g * 1.3f, grass.b + g * 0.6f));
 				}
 			}
-			Line(t, 3, white, 40);
-			Line(t, 14, white, 15);
-			Line(t, 26, yellow, 40);
-			Line(t, 53, yellow, 40);
-			Line(t, 65, white, 15);
-			Line(t, 76, white, 40);
+			Line(t, 3 + o, white, 40);
+			Line(t, 14 + o, white, 15);
+			Line(t, 26 + o, yellow, 40);
+			Line(t, 53 + o, yellow, 40);
+			Line(t, 65 + o, white, 15);
+			Line(t, 76 + o, white, 40);
 			t.Apply();
 			return t;
 		}

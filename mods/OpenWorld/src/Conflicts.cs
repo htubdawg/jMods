@@ -218,6 +218,20 @@ namespace HalfGripOpenWorld
 		/// <summary>A car's body as swept: half its length and half its width (the game's enemy cars are about 14 by 5.4), with a little room.</summary>
 		internal const double HalfLength = Traffic.CarLength * 0.5 + 0.3, HalfWidth = 2.7 + 0.3;
 
+		/// <summary>
+		/// A tractor trailer's half width as swept, with the same room (102 inches against the enemy car's 5.4 units): the trunk's straight
+		/// on connectors, the only ones a truck takes (they are through traffic), are swept that wide, so a truck there meets a car turning
+		/// beside it (a tight turn off the next lane) where two cars would pass.
+		/// </summary>
+		internal const double TruckHalfWidth = Traffic.TruckWide * 0.5 + 0.3;
+
+		/// <summary>How wide connector <paramref name="c"/>'s body is swept: a truck's on the trunk's straight on connectors, else a car's.</summary>
+		internal static double HalfWidthOf(int c)
+		{
+			Lanes.Connector cn = Lanes.Connectors[c];
+			return cn.Turn == 0 && Network.Roads[Traffic.Edges[Lanes.All[cn.From].Edge].Road].Kind == RoadKind.Trunk ? TruckHalfWidth : HalfWidth;
+		}
+
 		/// <summary>Per connector, its car's body at each distance of its middle along it (a step apart, from the front at the stop line to the tail out of the box): middle, axis, and the box round them all.</summary>
 		private static Body[] bodies;
 
@@ -356,8 +370,8 @@ namespace HalfGripOpenWorld
 		{
 			a0 = a1 = b0 = b1 = 0.0;
 			Body p = BodyOf(a), q = BodyOf(b);
-			double hl = HalfLength + margin, hw = HalfWidth + margin;
-			double reach = 2.0 * Math.Sqrt(hl * hl + hw * hw);
+			double hl = HalfLength + margin, hwa = HalfWidthOf(a) + margin, hwb = HalfWidthOf(b) + margin;
+			double reach = Math.Sqrt(hl * hl + hwa * hwa) + Math.Sqrt(hl * hl + hwb * hwb);
 			if (p.X0 - reach > q.X1 || q.X0 - reach > p.X1 || p.Z0 - reach > q.Z1 || q.Z0 - reach > p.Z1)
 			{
 				return false;
@@ -374,7 +388,7 @@ namespace HalfGripOpenWorld
 				for (int j = 0; j < q.F.Length; j++)
 				{
 					double dx = q.Cx[j] - cx, dz = q.Cz[j] - cz;
-					if (dx * dx + dz * dz > r2 || !Overlap(dx, dz, p.Ux[i], p.Uz[i], q.Ux[j], q.Uz[j], hl, hw))
+					if (dx * dx + dz * dz > r2 || !Overlap(dx, dz, p.Ux[i], p.Uz[i], q.Ux[j], q.Uz[j], hl, hwa, hwb))
 					{
 						continue;
 					}
@@ -395,27 +409,28 @@ namespace HalfGripOpenWorld
 			return true;
 		}
 
-		/// <summary>Whether two car bodies overlap: middles (dx, dz) apart, axes u and v (separating axes, the four sides' normals).</summary>
-		private static bool Overlap(double dx, double dz, double ux, double uz, double vx, double vz, double hl, double hw)
+		/// <summary>Whether two bodies overlap: middles (dx, dz) apart, axes u and v, half length <paramref name="hl"/> each, half widths
+		/// <paramref name="hwa"/> and <paramref name="hwb"/> (separating axes, the four sides' normals).</summary>
+		private static bool Overlap(double dx, double dz, double ux, double uz, double vx, double vz, double hl, double hwa, double hwb)
 		{
 			// Along each axis, the two half extents projected against the middles' distance.
 			double uv = Math.Abs(ux * vx + uz * vz), uvp = Math.Abs(ux * -vz + uz * vx);
 			// Axis u: the first body's length.
-			if (Math.Abs(dx * ux + dz * uz) > hl + hl * uv + hw * uvp)
+			if (Math.Abs(dx * ux + dz * uz) > hl + hl * uv + hwb * uvp)
 			{
 				return false;
 			}
 			// Axis u's normal: the first body's width.
-			if (Math.Abs(-dx * uz + dz * ux) > hw + hl * uvp + hw * uv)
+			if (Math.Abs(-dx * uz + dz * ux) > hwa + hl * uvp + hwb * uv)
 			{
 				return false;
 			}
 			// Axis v.
-			if (Math.Abs(dx * vx + dz * vz) > hl + hl * uv + hw * uvp)
+			if (Math.Abs(dx * vx + dz * vz) > hl + hl * uv + hwa * uvp)
 			{
 				return false;
 			}
-			return Math.Abs(-dx * vz + dz * vx) <= hw + hl * uvp + hw * uv;
+			return Math.Abs(-dx * vz + dz * vx) <= hwb + hl * uvp + hwa * uv;
 		}
 
 		// ---- who gives way -------------------------------------------------------------------------------------------------------
