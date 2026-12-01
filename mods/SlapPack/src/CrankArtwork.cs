@@ -8,13 +8,16 @@ namespace HalfGripSlapPack
 {
     internal static class WindowMaterials
     {
-		/// <summary>Draws glass deposits before transparent guns/hands, retaining opaque depth occlusion.</summary>
+		/// <summary>Draws glass deposits in distance order with the other transparent surfaces.</summary>
 		internal static Material Precipitation(Color color, Texture texture, List<Object> owned)
 		{
 			Material material = Transparent(color, texture, owned);
-			// Transparent gun materials need not write depth. A later queue would
-			// paint deposits over them regardless of their distance from the glass.
-			material.renderQueue = (int)RenderQueue.Transparent - 1;
+			// Same queue as ordinary transparents (3000), where URP sorts back to front by distance:
+			// exhaust, ice and tree sprites beyond the glass draw first and are covered by thin snow or
+			// water, while nearer cockpit surfaces (hands, gun sprites, stalks) still draw over it.
+			// 2999 drew it before everything transparent, so far-away smoke painted over the snow;
+			// 3001 drew it after everything, painting snow over the hands.
+			material.renderQueue = (int)RenderQueue.Transparent;
 			return material;
 		}
 

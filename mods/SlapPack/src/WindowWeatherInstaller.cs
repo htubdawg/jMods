@@ -21,7 +21,9 @@ namespace HalfGripSlapPack
 		private WindshieldWeatherSource source;
 		private List<WindowWeatherSurface> surfaces = new List<WindowWeatherSurface>();
 		private readonly List<Object> owned = new List<Object>();
-		private float nextScan, elapsed;
+		private float nextScan;
+		/// <summary>Same whole-frame cadence as the windshield, so all glass updates in step with the picture.</summary>
+		private WindshieldWeatherClock clock = new WindshieldWeatherClock();
 		private int signature;
 		private float nextMirrorDiagnostic;
 		private bool subscribed;
@@ -87,9 +89,9 @@ namespace HalfGripSlapPack
 		{
 			if (!ChassisCompatibility.AllowsAdditions) { RemoveWeather(); return; }
 			if (!car || source == null || surfaces.Count == 0 || Time.timeScale <= 0) return;
-			elapsed += Time.deltaTime;
-			if (elapsed < 0.05f) return;
-			float dt = Mathf.Min(elapsed, 0.1f); elapsed = 0;
+			clock.Record(Time.deltaTime, 0, 0, false);
+			if (!clock.TryStep(out float seconds, out _, out float _, out float _)) return;
+			float dt = Mathf.Min(seconds, 0.1f);
 			WindshieldPrecipitation weather = source.Read(car);
 			Vector3 velocity = car.rb ? car.rb.linearVelocity : Vector3.zero;
 			Vector3 relative = car.transform.InverseTransformDirection(weather.Wind - velocity);
@@ -104,7 +106,7 @@ namespace HalfGripSlapPack
 
 		private void ClearOwned()
 		{
-			surfaces.Clear(); source = null; elapsed = 0;
+			surfaces.Clear(); source = null; clock = new WindshieldWeatherClock();
 			for (int i = owned.Count - 1; i >= 0; i--)
 				if (owned[i]) { if (owned[i] is GameObject go) go.SetActive(false); Object.Destroy(owned[i]); }
 			owned.Clear();
