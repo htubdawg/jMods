@@ -172,8 +172,6 @@ namespace HalfGripOpenWorld
 			root.AddComponent<SignalHeads>().Setup(tm, lit, assets);
 			// The highway's guard rail, laid out once the lights are (it keeps clear of their poles); breakable.
 			root.AddComponent<GuardRailView>().Setup(tm, lit, assets);
-			// The tractor trailer, for now only parked in front of the car on a debug key to be looked at.
-			root.AddComponent<TruckShow>().Setup(tm, lit, assets);
 
 			PlaceGrid(tm, env, out Vector3 forward);
 			assets.Add(Tunnels(lit, roads[RoadMesh.Concrete]));
