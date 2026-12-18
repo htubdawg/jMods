@@ -14,6 +14,7 @@ latest published release back in every six hours. Anything edited under `mods/` 
 | `Helicopter` | `HalfGripHelicopter` |
 | `Stereo` | `HalfGripStereo` |
 | `SlapPack` | `HalfGripSlapPack` |
+| `SantasWorkshop` | `HalfGripSantasWorkShop` |
 
 Supporting repos: `htubdawg/HalfGripRefs` (private: game DLLs and scene dumps for compile checks; its README gives the current game
 version) and `4l3x4nd3r0/HalfGripTools` (the mod loader, public; current version is `Plugin.Version` in `HalfGripTools/Plugin.cs`).
@@ -46,8 +47,9 @@ starting** (`git ls-remote --tags https://github.com/htubdawg/<repo>`; the tag's
 | Helicopter | v0.2.7, game 0.419, tools 1.0.6 | **Done**. |
 | Stereo | v0.3.0, game 0.419, tools 1.0.6 | **Done** for v0.2.4 (htubdawg/HalfGripStereo#4). v0.3.0 (#5, #6: scroll-wheel knobs, wallet pop-out) not re-audited; README section updated for it. |
 | SlapPack | v0.8.18, game 0.419, tools 1.0.6 | **Done** for v0.8.13 (htubdawg/HalfGripSlapPack#6, #7). v0.8.14–0.8.18 (#8–#10: icon, stalk lighting, mouse-wheel and articulated tandem wipers) not re-audited; README section updated for them. |
+| SantasWorkshop | none yet (first release will be v0.0.111, game 0.419, tools 1.0.6) | Added to the sync and README 2026-12-18. Audited in its own repo before release (htubdawg/HalfGripSantasWorkShop#3). Multiplayer only. The README picture (`docs/workshop-grab.jpg`) reaches its `main` with #3. |
 
-Every mod has been audited once. Current versions when this was written: game **0.419** (HalfGripRefs), HalfGripTools **1.0.6**.
+Every mod has been audited once (Santa's Workshop in its own repo, before its first release). Current versions when this was written: game **0.419** (HalfGripRefs), HalfGripTools **1.0.6**.
 Check both again before using them. When either changes, or a mod gets a new release, check that mod again the same way and
 add a row note here.
 
