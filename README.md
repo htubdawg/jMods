@@ -1,6 +1,6 @@
 # jMods
 
-A collection of mods for [Half Grip](https://store.steampowered.com/app/4163270/), adding an open world, procedural race tracks, cockpit equipment, working car controls and windshield weather, and new ways to play.
+A collection of mods for [Half Grip](https://store.steampowered.com/app/4163270/), adding an open world, procedural race tracks, a co-op Christmas boss chase, cockpit equipment, working car controls and windshield weather, and new ways to play.
 
 Each mod is maintained in its own repository. This collection automatically pulls the latest published releases into one place for easy installation.
 
@@ -79,6 +79,14 @@ More things to grab in your car: an adjustable rear-view mirror, working window 
 | Wipers parked | Mid-sweep, clearing the rain |
 |---|---|
 | ![Wipers parked](https://raw.githubusercontent.com/htubdawg/HalfGripSlapPack/main/docs/images/wipers-stopped.png) | ![Wipers sweeping](https://raw.githubusercontent.com/htubdawg/HalfGripSlapPack/main/docs/images/wipers-moving.png) |
+
+### [Santa's Workshop](https://github.com/htubdawg/HalfGripSantasWorkShop)
+
+A co-op Christmas chase at night for up to six cars, played in a [Multiplayer](https://github.com/4l3x4nd3r0/HalfGripMods) room, with AI teammates filling the empty seats. A Yeti fights the pack from the open back of a souped-up tractor trailer, from the Arctic through the North Pole, Santa's Village and Santa's Workshop, where a second Yeti grabs a present and leaps onto the trailer roof. Shoot or ram the Yetis through the open rear door, dodge barrels, snow clouds, ice slicks and rams, and pick up ammo barrels on the road. Wrecked or stranded drivers are towed back to the pack by reindeer. When the Yetis are beaten the pack takes on the truck while Santa drops ammo, then rolls out into the Arctic to see a steam train arrive.
+
+**Early release:** multiplayer only for now (solo isn't supported yet). Pick **Santa's Workshop** in the room's map picker; every player needs the same version. The optional RPG mod's rockets also hurt the Yeti.
+
+![Santa's Workshop](https://raw.githubusercontent.com/htubdawg/HalfGripSantasWorkShop/main/docs/workshop-grab.jpg)
 
 ## Updates
 
